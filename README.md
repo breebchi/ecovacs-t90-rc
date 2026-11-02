@@ -341,5 +341,6 @@ tools/login.py        one-time interactive login
 tools/probe.py        protocol probe: devices, dump, step, move, goto, rooms, raw, stop
 tests/                unit tests + end-to-end suite
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
-docs/findings.md      measurements on real hardware — fill this in
+docs/findings.md      measurements on real hardware, and how to take more
+docs/map-view-plan.md next feature: floorplan, click-to-go, room tapping
 ```
