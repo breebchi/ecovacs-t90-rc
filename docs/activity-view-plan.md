@@ -3,10 +3,12 @@
 At-a-glance view of **what the robot is doing** and **what the base station is doing**, plus
 live clean stats, timers and recent transitions.
 
-**Status: complete and verified against the simulator only.** The robot was *not* contacted in
-this milestone (the owner has not confirmed real-robot commands yet), so every claim below is
-either library-derived (read from `deebot-client` 18.7.0) or simulator-verified. Anything that
-needs the real robot is listed under [Open questions](#open-questions-for-the-next-real-robot-session).
+**Status: complete.** The panel and its model are verified against the simulator (unit, smoke
+and headless-browser suites). The read-only queries behind it were then verified on the real
+T90 PRO OMNI (fw 1.103.0) without sending a state-changing command: `getWorkState`, `getStats`,
+`getError`, `getChargeState`, `getBattery` and `getStationState` all answer `code 0`. The
+push messages and the station's busy phases during a real clean are still unobserved — see
+[Open questions](#open-questions-for-the-next-real-robot-session).
 
 The agreed interface is in [`.tmp/activity-contract.md`](../.tmp/activity-contract.md)
 (gitignored); this document is the durable record.
@@ -26,18 +28,18 @@ Acceptance criteria used for the milestone:
 - the panel shows a live timer and a newest-first history of transitions;
 - the page makes **no extra network request** and sends no command;
 - the simulator makes all of it observable and deterministic;
-- no real-robot contact, no new gateway/daemon, no dependencies.
+- the panel itself is read-only: no robot command, no new gateway/daemon, no dependencies.
 
 ---
 
-## 2. Data sources (library-derived, no robot contact)
+## 2. Data sources (library-derived; read-only checks against the robot)
 
 From `deebot-client` **18.7.0**, class `twunby` (the T90 PRO OMNI profile):
 
 | Capability | Events | Notes |
 |---|---|---|
 | `getWorkState` + push `onWorkState` | `StateEvent` (robot), `StationEvent` (station) | the T90 profile wires **both** the robot state and the station state to `GetWorkState`. `onWorkState` carries `robotState.state` × `stationState.state` and the `paused` flag |
-| `getStats` + push `onStats` | `StatsEvent(area, time, type)` | `area`/time/type copied verbatim from the payload (the library does no unit conversion); deebot-client's HA integration labels them m² / min |
+| `getStats` + push `onStats` | `StatsEvent(area, time, type)` | `area`/time/type copied verbatim from the payload (the library does no unit conversion). **Measured on the T90:** `area` is m², `time` is **seconds** (1260 s = 21 min); the UI prints minutes |
 | `getError` | `ErrorEvent(code, description)` | last code from the payload's `code` list, mapped through the library's error table |
 | `getBattery(is_available_check=True)` | `AvailabilityEvent(available)` | robot reachable / unreachable |
 | `getPos` | `PositionsEvent` | `deebotPos` + `chargePos`; the hub derives `at_station` from the two poses |
@@ -75,7 +77,7 @@ Added to `GET /api/state` and to **every** WS `state` frame (the hub merges it i
     "detail": null,
     "since": 1762112345.25,
     "at_station": false,
-    "stats": {"area": 12.5, "time": 4, "type": "freeClean"},
+    "stats": {"area": 12.5, "time": 240, "type": "freeClean"},
     "error": null
   },
   "station": {"state": "idle", "since": 1762112340.0},
@@ -100,7 +102,8 @@ Semantics:
   It restarts when the manual overlay clears.
 - `at_station` is `true` when both live poses are known and ≤ 75 mm apart, `null` when either
   is unknown. It is recomputed on every `PositionsEvent`, never assumed from a command.
-- `stats` is the last `StatsEvent` exactly as reported (never fabricated), else `null`.
+- `stats` is the last `StatsEvent` exactly as reported (never fabricated), else `null`;
+  `time` is in seconds (the card prints minutes — measured on the real robot).
 - `error` is `{"code": int|null, "description": str|null}`; the last error is kept.
 - `available` is a bool, `null` until a `AvailabilityEvent` arrives.
 - `history` is newest first, **max 12**, effective-state transitions only (reported robot
@@ -144,7 +147,7 @@ masquerades as a clean.
 | Action | Emitted activity |
 |---|---|
 | start | battery 88, `StateEvent("idle")`, WorkMode vacuum, Positions, `AvailabilityEvent(True)`, `StationEvent(IDLE)` |
-| clean start (`clean_V2 start`, auto/freeClean/mapPoint) | `StateEvent("cleaning")` + a stats ticker emitting `StatsEvent(area, time)` every **2.5 s** (area +2.5 m², time +1 min) |
+| clean start (`clean_V2 start`, auto/freeClean/mapPoint) | `StateEvent("cleaning")` + a stats ticker emitting `StatsEvent(area, time)` every **2.5 s** (area +2.5 m², time +60 s) |
 | manual pulse (`move forward` …) | **no** robot state event — the hub overlay shows `manual` + act; `move stop` clears it |
 | `charge` (`{"act":"go"}`) or `clean_V2 stop_and_return` | `returning` → (1 s) dock at the station + Positions → `docked` → station cycle: **emptying_dustbin 1.5 s → washing_mop 1.5 s → drying_mop 2.5 s → idle** |
 | raw `stationAction` `{"act":1,"type":N}` | N=1 emptying_dustbin, N=2 drying_mop, N=4 washing_mop; runs ~**3 s** then idle (cancels any prior cycle) |
@@ -152,12 +155,13 @@ masquerades as a clean.
 
 ---
 
-## 5. Verification (simulator only)
+## 5. Verification
 
-Run everything with a simulator you start yourself; never against the real gateway:
+Run the automated suites with a simulator you start yourself; the smoke/browser suites send
+commands, so they must never point at the real gateway:
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"          # 102 unit tests
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"          # 105 unit tests
 ./start.sh --simulate --port 8790 &                                     # background job
 .venv/bin/python tests/smoke_test.py http://127.0.0.1:8790              # 66 end-to-end checks
 .venv/bin/python .tmp/m5_activity_check.py http://127.0.0.1:8790        # 43 browser checks
@@ -165,7 +169,7 @@ Run everything with a simulator you start yourself; never against the real gatew
 
 | Suite | Result |
 |---|---|
-| Unit (`python -m unittest discover`) | **102/102 pass** — 67 pre-existing + 35 new in `tests/test_activity.py` (state-name normalization, snapshot shape, transitions/`since`, history order/cap, manual-overlay semantics, `at_station`/stats/error/availability, reset, snapshot isolation, hub integration) |
+| Unit (`python -m unittest discover`) | **105/105 pass** — 67 pre-existing + 35 activity tests in `tests/test_activity.py` (state-name normalization, snapshot shape, transitions/`since`, history order/cap, manual-overlay semantics, `at_station`/stats/error/availability, reset, snapshot isolation, hub integration) + 3 gateway-lifecycle tests in `tests/test_hub_lifecycle.py` (startup sends only read-only commands; idle shutdown sends nothing; a running manual sequence still gets `move stop`) |
 | End-to-end (`tests/smoke_test.py` against `--simulate`) | **66/66 checks pass** — the 39 pre-existing checks stay green; 27 new activity checks: initial robot/station names + availability, `state.state` is a name, manual overlay during a pulse and gone afterwards, live stats after a room clean, charge docks + station busy state + eventually idle + `at_station`, raw `stationAction` + history, history newest-first/capped, unchanged connected/simulated flags |
 | Browser (headless Chrome, `.tmp/m5_activity_check.py`) | **43/43 checks pass** — panel between banner and map, all required ids, idle → cleaning via Room-mode UI, ticking `for Ns` timers, `Robot started cleaning` + timestamped station rows, station busy → idle on charge, identical read-only tab, and after socket close the header says `offline`, both cards switch to `Offline`, the timers hide and the history remains |
 | Screenshots | `.tmp/m5-activity-idle.png`, `.tmp/m5-activity-cleaning.png`, `.tmp/m5-activity-station.png`, `.tmp/m5-activity-offline.png` — visually inspected |
@@ -174,31 +178,50 @@ The smoke and browser suites start with a read-only `GET /api/state` and **refus
 unless the server reports `simulated: true`, so they cannot command the real robot by
 accident. The browser harness also restarts the *simulated* hub for a deterministic baseline.
 
-**Not verified:** anything requiring the real robot. No real gateway was started, no probe was
-run and no Ecovacs endpoint was contacted while building or verifying this milestone.
+### Real-robot read-only checks (2026-11-02, fw 1.103.0)
+
+After the simulator work the owner allowed **read-only** access to the robot. No command that
+changes robot or station state was sent — every query below is a `get*` RCP, and the shutdown
+path that could send `move stop` was not exercised.
+
+| Query | Reply (abridged) | Conclusion |
+|---|---|---|
+| `getWorkState` | `{"paused":0,"robotState":{"state":"idle","trigger":"app"},"stationState":{"state":"idle","trigger":"app"}}` | answers `code 0`; idle/idle maps to station `IDLE` and no robot event |
+| `getStats` | `{"area":14,"time":1260,"type":"","start":"1793648946"}` | area in **m²**, time in **seconds** (21 min) — this corrected the UI, which had printed `time` as minutes |
+| `getError` | `{"code":[]}` | no error |
+| `getChargeState` | `{"isCharging":1,"mode":"autoEmpty","chargeRate":0}` | maps to robot `DOCKED` |
+| `getStationState` | `{"state":0,"content":{"type":0,"motionState":0,"error":[314],"subContent":{"handEmpty":{...}}}}` | **supported by the T90** even though the `twunby` profile does not wire it |
+| `getBattery` | `{"value":99,...}` | reachability confirmed |
+
+The live gateway derived the expected panel state from those events: robot `docked` at the
+station (`at_station` true), station `idle`, stats `14 m² / 1260 s`, availability true.
+
+**Still not verified:** the `onWorkState`/`onStats` *pushes*, the emptying/washing/drying
+phases during a real clean, and the remaining questions in §6. No state-changing command was
+sent in any session.
 
 ---
 
 ## 6. Open questions for the next real-robot session
 
-These are the M5 items that need the robot (and the owner's explicit go-ahead). Ordered by how
-much they affect the view:
+Remaining M5 items that need a real clean observed (read-only). The units and `getStationState`
+questions are now answered in §5; the rest are still open:
 
-1. **Does the T90 push `onWorkState` at all?** The `twunby` profile subscribes to
-   `GetWorkState`, which should make deebot-client request `getWorkState`; whether the robot
-   *pushes* `onWorkState` while cleaning/docking is unverified. If it only answers the request,
-   the cards will freeze between refreshes — check with `./start.sh` and a clean, then watch
-   the state panel/log.
-2. **`onStats` push and units.** Does the robot push `onStats` while cleaning, and what are
-   `area` / `time` really (m² / min? cm²? seconds?) and what `type` strings appear? The UI
-   currently prints them as `m²` and `min` (deebot-client's HA convention).
+1. **Does the T90 push `onWorkState` at all?** ✅ the `getWorkState` refresh answers on
+   hardware; whether the robot *pushes* `onWorkState` while cleaning/docking is still
+   unverified (none was observed while docked). If it only answers the request, the cards will
+   freeze between refreshes — watch the state panel/log during a clean started from the app.
+2. **`onStats` push and `type` strings.** ✅ units answered: `area` is m² and `time` is
+   **seconds** (the UI converts to minutes). Still open: does the robot *push* `onStats` while
+   cleaning, and which `type` strings appear (`""` was observed while docked)?
 3. **Station cycle after `charge` / `stop_and_return`.** The simulator models
    emptying → washing → drying → idle. On hardware: does `charge` trigger a station cycle at
    all, in what order, and how long is each phase? The panel should still be correct even if it
    does not, but the browser check's timings are simulator-based.
-4. **`getStationState` support.** The library has `GetStationState`/`OnStationState`
-   (with `content.type`/`content.motionState`), but the `twunby` profile does not wire it.
-   Does this firmware answer it? If yes, it is a second, possibly more direct station source.
+4. **`getStationState` ✅ answered** — the T90 answers it with `content.type`,
+   `content.motionState`, `content.error` and `handEmpty`, even though the `twunby` profile does
+   not wire it. Still open: what the `type` values mean for every station phase, and whether it
+   is a better source than `getWorkState` during a real clean.
 5. **`onWorkState` pairs on this firmware.** The library mapping only handles robot
    `idle`/`cleaning` × station `idle`/`goCharging`/`goEmptying`/`emptying`/`washing`/`drying`
    and the `paused` flag. Does the T90 emit these exact strings, and are there extra values the
@@ -215,7 +238,6 @@ much they affect the view:
 9. **Battery-dependent "Fully charged".** The label assumes battery 100 means fully charged
    while docked; check what the robot reports at the end of a charge.
 
-Once the owner approves real-robot commands, the safest first pass is observation only: start
-the real gateway, watch the panel during a manual clean started from the *vendor app*, and
-compare it with the app's own status display. No command from this repo is needed to answer
-most of the questions above.
+The safest way to finish these is observation only — which is already allowed: keep the
+gateway connected, start a clean from the *vendor app*, and watch the activity panel/log. No
+command from this repo is needed to answer them.

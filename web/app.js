@@ -272,6 +272,14 @@ function activityStatText(value) {
   return String(Number(number.toFixed(1)));
 }
 
+/* StatsEvent.time is in seconds (deebot-client's HA sensor divides by 60 for its minute
+ * sensor; measured: 1260 s = 21 min). The card shows minutes. */
+function activityMinutesText(seconds) {
+  const number = Number(seconds);
+  if (!Number.isFinite(number)) return null;
+  return String(Math.max(0, Math.round(number / 60)));
+}
+
 /* "for 12s" / "for 3m 05s" from an epoch-seconds "since"; null when since is unknown. */
 function activityDurationText(since) {
   if (since == null) return null;
@@ -320,7 +328,7 @@ function activityRobotDetail(state, robot, robotState) {
       if (stats) {
         const area = activityStatText(stats.area);
         if (area != null) parts.push(`${area} m²`);
-        const minutes = activityStatText(stats.time);
+        const minutes = activityMinutesText(stats.time);
         if (minutes != null) parts.push(`${minutes} min`);
       }
       if (room) parts.push(`in ${room}`);

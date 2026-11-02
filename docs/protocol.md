@@ -216,10 +216,10 @@ So: `1,3;1,7` means "room 3 once, then room 7 once".
 | map info | `getMapInfo_V2` | `{"mid":"<mid>","type":"0"}` | **V2**; `type` is required (`20011` without it). Base64+zstd JSON of **vector layers in millimetres** — no bitmap |
 | room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2**; `ar` = rooms, also `vw`/`mw` = virtual walls / no-mop zones. Base64+zstd JSON of room records, no polygons |
 | clean trace | `getMapTrace` | `{"pointCount":200,"traceStart":0}` | base64+zstd 5-byte points; not the floorplan |
-| work state (robot + station) | `getWorkState` | — | 📖 wired in the T90 `twunby` profile; pushes `onWorkState`; see the mapping below. **Not hardware-verified in this session** (robot not contacted) |
-| station state only | `getStationState` | — | 📖 exists in the library (`OnStationState`), but **not wired by the `twunby` profile**; T90 support ❓ |
-| clean stats | `getStats` | — | 📖 pushes `onStats`; `area`, `time`, `type` exactly as reported. Units are library-derived (see below), unverified on this hardware |
-| error | `getError` | — | 📖 `ErrorEvent(code, description)`; a non-zero code is mapped through the library's error-code table |
+| work state (robot + station) | `getWorkState` | — | ✅ answers on the T90 (read-only probe, docked: `robotState`/`stationState` = `idle`/`idle`); 📖 wired in the `twunby` profile. The `onWorkState` **push** is still ❓ (none observed while docked) |
+| station state only | `getStationState` | — | ✅ **answers on the T90** (`state`, `content.type`, `content.motionState`, `content.error`, `handEmpty`) even though the `twunby` profile does not wire it; the gateway does not use it |
+| clean stats | `getStats` | — | ✅ answers on the T90: `area` in **m²**, `time` in **seconds** (measured 14 m² / 1260 s = 21 min), `type` `""` while docked. The `onStats` push is still ❓ |
+| error | `getError` | — | ✅ answers on the T90 (`{"code":[]}` = no error); `ErrorEvent(code, description)` via the library's error-code table |
 | old map endpoints | `getMajorMap`, `getMapSubSet`, `getMapImage` | | ❌ `20003` on T90 |
 | minor map | `getMinorMap` | `{"mid":"<mid>","type":"ol","pieceIndex":0}` | ❌ `20005 get minor map fail`; no major/minor capability in the T90 profile |
 
@@ -229,10 +229,12 @@ must go through the `_V2` family. The floorplan is vector data; see
 
 #### Activity events: work state, station, stats, errors
 
-The "current activity" view (M5) reads four more event families. **Everything in this block is
-library-derived** from `deebot-client` **18.7.0**, class `twunby`, and was **not
-hardware-verified in this session** — the robot was not contacted (the owner has not confirmed
-real-robot commands yet), so the gateway and the panel were exercised against `--simulate` only.
+The "current activity" view (M5) reads four more event families. The **refresh commands were
+verified read-only on the real robot** (2026-11-02, fw 1.103.0): `getWorkState`, `getStats`,
+`getError`, `getChargeState`, `getBattery` and even `getStationState` answer `code 0`; no
+state-changing command was sent. The **push** messages (`onWorkState`, `onStats`) and the
+station's busy phases during a real clean remain unverified — the robot stayed docked. The
+mapping below is from `deebot-client` **18.7.0**, class `twunby`.
 
 The T90 profile (`deebot_client/hardware/twunby.py`) wires these as
 `state=CapabilityEvent(StateEvent, [GetChargeState(), GetWorkState()])`,
@@ -261,15 +263,19 @@ still emitted). The station enum is `0 IDLE, 1 EMPTYING_DUSTBIN, 2 WASHING_MOP, 
 
 `onStats` (`deebot_client/messages/json/stats.py`) notifies
 `StatsEvent(area, time, type)` with the payload fields copied verbatim; the library does not
-convert them. deebot-client's Home Assistant integration presents `area` as m² and `time` as
-minutes, so that is what this repo labels them — **the units themselves are unverified on this
-hardware**. `getStats` is the refresh command; `onStats` is the push.
+convert them. **Measured on the T90:** `area` is m² and `time` is **seconds** — `getStats`
+returned `area: 14, time: 1260` after a 21-minute clean (deebot-client's HA sensor divides
+`time` by 60 for its minutes sensor, which is what the UI here does too). `getStats` is the
+refresh command; the `onStats` push itself was not observed while docked.
 
 `getError` answers with a `code` list; the library takes the last code, maps it through its
 error table and notifies `ErrorEvent(error, description)` (also `StateEvent(ERROR)` for
-non-zero codes). `getStationState`/`onStationState` exists in the library
-(`state`, plus `content.type`/`content.motionState` for emptying/drying) but the T90 kernel
-profile does not use it.
+non-zero codes). The T90 answered `getError` with `{"code": []}` while docked (no error).
+
+`getStationState` **is supported by the T90** (read-only reply: `state: 0`, `content.type: 0`,
+`content.error: [314]`, `content.subContent.handEmpty`) even though the `twunby` profile does
+not wire it. `deebot-client`'s `OnStationState` only maps emptying and drying, so the gateway
+keeps using `getWorkState` for the station card.
 
 ---
 

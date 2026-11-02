@@ -62,7 +62,13 @@ that matters:
 - **closing the tab cancels a running pulse sequence** and sends `stop`;
 - **`stop` is never throttled**;
 - **watchdog** stops anything that is continuously moving if input goes quiet;
-- **crashed process ≠ moving robot** — shutdown sends `stop` first.
+- **startup is read-only** — connecting sends only the state/map queries the panel needs
+  (`getWorkState`, `getStats`, `getError`, `getChargeState`, `getBattery`, `getPos`, map
+  reads). No motion command is sent when the gateway starts;
+- **crashed process ≠ moving robot, but an idle robot is not nudged** — shutdown sends
+  `move stop` only if a manual pulse/turn is still running. The T90 accepts a `move` RCP even
+  while docked, so the old unconditional stop on shutdown made a gateway restart look like "the
+  robot drove forward by itself"; an idle or docked robot now receives no command at shutdown.
 
 ---
 
@@ -196,10 +202,16 @@ clean starts `cleaning` plus a growing `onStats`-like stream (one tick every 2.5
 mop (1.5 s) → drying mop (2.5 s) → idle`, and a raw `stationAction` runs its named state for
 ~3 s then idles. Manual pulses show as `Manual drive` while `state.driving` is set.
 
-**Real-robot push is not yet verified — the robot was not contacted in this milestone.**
-Whether the T90 actually pushes `onWorkState`/`onStats`, and what `getStats`' area/time units
-are on this hardware, is open (see the roadmap). Everything above was verified against
-`--simulate` only.
+**Read-only verification on the real robot (2026-11-02, fw 1.103.0)** — no state-changing
+command was sent: `getWorkState`, `getStats`, `getError`, `getChargeState`, `getBattery` and
+`getStationState` all answered `code 0`. Measured facts: `getStats.time` is **seconds**
+(1260 s = 21 min) and `area` is m², so the card prints minutes; `getWorkState` returned
+`robotState/stationState: idle/idle` while docked; an empty `getError` is `{"code": []}`; and
+the T90 answers `getStationState` (`state`, `content.type`, `content.motionState`,
+`handEmpty`) even though the `twunby` profile does not wire it. **Still unverified:** the
+`onWorkState`/`onStats` *pushes* (the robot stayed docked and no clean was triggered) and the
+station's emptying/washing/drying phases during a real clean. The simulator model below is what
+the tests cover.
 
 ### The map
 
@@ -420,7 +432,7 @@ joystick's command builder out of the APK — not for shipping a modded app.
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 102 unit tests
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 105 unit tests
 ./start.sh --simulate --port 8790 &                              # then:
 .venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 66 end-to-end checks
 ```
@@ -433,8 +445,9 @@ map-payload decoder, the gateway's map loader/disk cache (synthetic zstd payload
 floor plan is committed), the simulator's room centres and multi-room `freeClean` parser,
 the pure activity model (35 tests: state-name normalization from the library's IntEnums, ints
 and strings; the manual-driving overlay and exactly which transitions history records; history
-order and the 12-entry cap; `since` restarts; stats/error/availability; reset) and the browser
-viewport transform. The transform tests run the same `web/viewport.js` the UI loads, through
+order and the 12-entry cap; `since` restarts; stats/error/availability; reset), the gateway
+lifecycle (startup sends only read-only commands; an idle shutdown sends no `move` — a running
+manual sequence still gets `stop`) and the browser viewport transform. The transform tests run the same `web/viewport.js` the UI loads, through
 Node (`node --test tests/viewport.test.js`, also invoked by `tests/test_viewport.py`; skipped
 without Node 18+), and check the forward/inverse pair for map angles 0/90/180/270 plus
 point-in-bounds and room hit testing: gap/outside points, boundary-inclusive edges, and
@@ -463,17 +476,20 @@ and its screenshots live in `.tmp/` and are gitignored.
 
 ## Roadmap
 
-- **next** — verify the activity feed on the real robot (the one open item of M5): does the T90
-  push `onWorkState`/`onStats`, what are `getStats`' area/time units, does `charge` /
-  `stop_and_return` really run the emptying → washing → drying station cycle as modelled, and
-  does `getStationState` work? Today all of that is library-derived and simulator-verified only.
+- **next** — finish the activity verification on the real robot. The read-only queries are done
+  (see the activity section: `time` is seconds, `getStationState` is supported), but the
+  `onWorkState`/`onStats` *pushes* and the emptying → washing → drying phases during a real
+  clean are still unobserved, because no clean was triggered in the read-only session.
+- **done** — startup/shutdown no longer nudges the robot: startup is provably read-only (a unit
+  test records every command the hub sends while starting), and shutdown sends `move stop` only
+  when a manual pulse/turn is still running.
 - **next** — find out whether a rotation smaller than ~200° is reachable (a speed or duration
   field the app may send); a ~200° step is coarse for manual positioning.
 - **done** — current activity view (M5): view-only robot/base-station cards, live stats,
   timers, recent-transition history, read-only and offline states, a deterministic simulator
-  model and a headless-browser check. Simulator-only — **real-robot push not yet verified (the
-  robot was not contacted in this milestone)**; the plan and open questions are in
-  [`docs/activity-view-plan.md`](docs/activity-view-plan.md).
+  model and a headless-browser check. The read-only queries were verified on the real robot;
+  the push messages and the station's busy phases during a real clean are still open. The plan
+  and open questions are in [`docs/activity-view-plan.md`](docs/activity-view-plan.md).
 - **done** — map view M4 (room taps): Point/Room mode, multi-room tap selection with a
   per-room count and the robot's actual work mode, dry-run/read-only, and an observable
   simulator. M1–M4 results are in [`docs/map-view-plan.md`](docs/map-view-plan.md); the

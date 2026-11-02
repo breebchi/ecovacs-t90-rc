@@ -392,15 +392,20 @@ class SimulatedTransport:
         self._stats_task = asyncio.create_task(self._stats_loop(clean_type))
 
     async def _stats_loop(self, clean_type: str) -> None:
-        """A plausible getStats/onStats stream: area and time only ever grow."""
+        """A plausible getStats/onStats stream: area and time only ever grow.
+
+        `StatsEvent.time` is in **seconds** (deebot-client's HA sensor divides by 60 for its
+        minutes sensor; measured on the real T90: 1260 s = 21 min), so a tick adds a minute of
+        cleaning time as 60 s.
+        """
         area = 0.0
-        minutes = 0
+        seconds = 0
         try:
             while True:
                 await asyncio.sleep(self.STATS_TICK_S)
                 area = round(area + 2.5, 1)
-                minutes += 1
-                await self._emit(StatsEvent(area=area, time=minutes, type=clean_type))
+                seconds += 60
+                await self._emit(StatsEvent(area=area, time=seconds, type=clean_type))
         finally:
             if self._stats_task is asyncio.current_task():
                 self._stats_task = None
@@ -809,15 +814,24 @@ class RobotHub:
         self._activity.set_at_station(distance <= AT_STATION_TOLERANCE_MM)
 
     async def close(self) -> None:
+        # Only a manual sequence that is actually running needs a stop on the wire. The T90
+        # accepts a `move` RCP even while docked, so an unconditional `move stop` made a
+        # gateway restart look like "the robot drove forward by itself". Startup and an idle
+        # shutdown must therefore never command the robot. Capture the driving state before
+        # cancelling the tasks that own it.
+        was_driving = self._state.get("driving")
         self._cancel_pulses()
         self._cancel_turn()
         if self._watchdog is not None:
             self._watchdog.cancel()
         if self._transport is not None:
-            try:
-                await self._send_move("stop")
-            except Exception:  # noqa: BLE001
-                _LOGGER.debug("final stop failed", exc_info=True)
+            if was_driving is not None:
+                try:
+                    await self._send_move("stop")
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("final stop failed", exc_info=True)
+            else:
+                _LOGGER.debug("nothing driving at shutdown; no robot command sent")
             await self._transport.stop()
         self._state["connected"] = False
         self._map_service = None

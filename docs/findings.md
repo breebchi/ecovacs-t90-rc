@@ -242,3 +242,27 @@ Answers: **no bitmap is discoverable** and **there is no pixel frame** — geome
 millimetres in the `getPos`/`mapPoint` frame. Outline bounds 10.90 × 9.25 m; every
 `getMapSet_V2` room centre falls inside its `getMapInfo_V2` polygon. No transform is needed
 for map↔robot; only viewport scale/offset + y-flip (+ map `angle`).
+
+### E12 — activity events (M5)  ✅ read-only answers; pushes ❓
+
+2026-11-02, fw 1.103.0, robot docked, battery 99%. After the M5 activity view was built the
+owner allowed **read-only** access: the queries below went through the already-running gateway's
+`POST /api/raw` (read-only `get*` RCPs). No motion, clean, charge, mode or station command was
+sent.
+
+| RCP | reply `data` (abridged) | conclusion |
+|---|---|---|
+| `getWorkState` | `{"paused":0,"robotState":{"state":"idle","trigger":"app"},"stationState":{"state":"idle","trigger":"app"}}` | answers ✅; idle/idle maps to station `IDLE` and no robot event |
+| `getStats` | `{"area":14,"time":1260,"type":"","start":"1793648946","cid":"1283796515","stopReason":"0-0-0",…}` | `area` is m²; `time` is **seconds** (1260 s = 21 min) — this corrected the UI, which had assumed minutes |
+| `getError` | `{"code":[]}` | no error |
+| `getChargeState` | `{"isCharging":1,"mode":"autoEmpty","chargeRate":0}` | maps to `DOCKED` |
+| `getStationState` | `{"state":0,"content":{"type":0,"motionState":0,"error":[314],"subContent":{"handEmpty":{"charging":0,"connect":0,"emptying":0,"powerFull":0}}}}` | supported ✅ even though the `twunby` profile does not wire it; `content.error:[314]` meaning unknown (no motion involved) |
+| `getBattery` | `{"value":99,"chargingVol":16450,"voltage":16390,"current":1804,"temperature":31}` | reachability confirmed |
+
+The gateway's derived panel state from the same session: robot `docked` at the station
+(`at_station` true — robot 99,183 vs station 101,181 ≈ 2.8 mm), station `idle`,
+stats `14 m² / 1260 s`, availability true.
+
+Not observed (the read-only session stayed docked): `onWorkState`/`onStats` pushes, station
+emptying/washing/drying phases, and any non-idle work-state pairs. Observe those by starting a
+clean from the vendor app while the gateway is connected; no command from this repo is needed.
