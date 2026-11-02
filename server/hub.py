@@ -35,14 +35,19 @@ from deebot_client.commands.json.map import GetCachedMapInfo, GetMapInfoV2, GetM
 from deebot_client.device import Device
 from deebot_client.exceptions import DeviceVerificationRequiredError
 from deebot_client.events import (
+    AvailabilityEvent,
     BatteryEvent,
     CachedMapInfoEvent,
+    ErrorEvent,
     PositionsEvent,
     RoomsEvent,
     StateEvent,
+    StationEvent,
+    StatsEvent,
     WorkMode,
     WorkModeEvent,
 )
+from deebot_client.events.station import State as StationState
 from deebot_client.hardware import get_static_device_info
 from deebot_client.models import DeviceInfo
 from deebot_client.mqtt_client import MqttClient, create_mqtt_config
@@ -50,6 +55,7 @@ from deebot_client.rs.map import PositionType
 
 from . import simmaps
 from .acts import DRIVE_ACTS, move_payload, turn_act, turn_hold_ms
+from .activity import AT_STATION_TOLERANCE_MM, ActivityTracker, robot_state_name
 from .auth import create_authenticator
 from .map_service import MapService
 from .replies import reply_code, reply_message
@@ -289,6 +295,17 @@ class SimulatedTransport:
 
     simulated = True
 
+    # Observable, deterministic station behaviour; these timings are part of the activity
+    # contract (see .tmp/activity-contract.md) and the smoke/browser checks rely on them.
+    STATS_TICK_S = 2.5
+    STATION_ACTION_S = 3.0
+    RETURN_S = 1.0
+    STATION_CYCLE: tuple[tuple[StationState, float], ...] = (
+        (StationState.EMPTYING_DUSTBIN, 1.5),
+        (StationState.WASHING_MOP, 1.5),
+        (StationState.DRYING_MOP, 2.5),
+    )
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._subs: dict[type, list[Any]] = {}
@@ -300,6 +317,9 @@ class SimulatedTransport:
         self._turn_deg_s = 60.0
         self._pulse_s = 3.0
         self._task: asyncio.Task[Any] | None = None
+        self._stats_task: asyncio.Task[Any] | None = None
+        self._station_task: asyncio.Task[Any] | None = None
+        self._return_task: asyncio.Task[Any] | None = None
         self.device_info = {
             "did": "sim-" + "0" * 8,
             "name": "DEEBOT T90 PRO OMNI (simulated)",
@@ -315,10 +335,20 @@ class SimulatedTransport:
         await self._emit(StateEvent("idle"))
         await self._emit(WorkModeEvent(WorkMode.VACUUM))
         await self._emit_positions()
+        await self._emit(AvailabilityEvent(available=True))
+        await self._emit(StationEvent(StationState.IDLE))
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
+        tasks = [
+            task
+            for task in (self._task, self._stats_task, self._station_task, self._return_task)
+            if task is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._task = self._stats_task = self._station_task = self._return_task = None
 
     async def _emit(self, event: Any) -> None:
         for callback in self._subs.get(type(event), []):
@@ -345,6 +375,90 @@ class SimulatedTransport:
                 ]
             )
         )
+
+    # -- simulated autonomous behaviour -------------------------------------------------
+    def _cancel_stats(self) -> None:
+        if self._stats_task is not None and not self._stats_task.done():
+            self._stats_task.cancel()
+        self._stats_task = None
+
+    def _cancel_station(self) -> None:
+        if self._station_task is not None and not self._station_task.done():
+            self._station_task.cancel()
+        self._station_task = None
+
+    def _start_stats(self, clean_type: str) -> None:
+        self._cancel_stats()
+        self._stats_task = asyncio.create_task(self._stats_loop(clean_type))
+
+    async def _stats_loop(self, clean_type: str) -> None:
+        """A plausible getStats/onStats stream: area and time only ever grow."""
+        area = 0.0
+        minutes = 0
+        try:
+            while True:
+                await asyncio.sleep(self.STATS_TICK_S)
+                area = round(area + 2.5, 1)
+                minutes += 1
+                await self._emit(StatsEvent(area=area, time=minutes, type=clean_type))
+        finally:
+            if self._stats_task is asyncio.current_task():
+                self._stats_task = None
+
+    def _start_station_cycle(self) -> None:
+        self._cancel_station()
+        self._station_task = asyncio.create_task(self._station_loop())
+
+    async def _station_loop(self) -> None:
+        """emptying_dustbin 1.5 s -> washing_mop 1.5 s -> drying_mop 2.5 s -> idle."""
+        try:
+            for state, delay in self.STATION_CYCLE:
+                await self._emit(StationEvent(state))
+                await asyncio.sleep(delay)
+            await self._emit(StationEvent(StationState.IDLE))
+        finally:
+            if self._station_task is asyncio.current_task():
+                self._station_task = None
+
+    def _start_station_action(self, state: StationState) -> None:
+        self._cancel_station()
+        self._station_task = asyncio.create_task(self._station_action_loop(state))
+
+    async def _station_action_loop(self, state: StationState) -> None:
+        """A raw stationAction (act: 1, type: N) runs for a few seconds, then idles."""
+        try:
+            await self._emit(StationEvent(state))
+            await asyncio.sleep(self.STATION_ACTION_S)
+            await self._emit(StationEvent(StationState.IDLE))
+        finally:
+            if self._station_task is asyncio.current_task():
+                self._station_task = None
+
+    def _cancel_return(self) -> None:
+        if self._return_task is not None and not self._return_task.done():
+            self._return_task.cancel()
+        self._return_task = None
+
+    def _start_return(self) -> None:
+        """Return + dock in the background, like a real robot (the RCP reply is immediate)."""
+        self._cancel_return()
+        self._cancel_stats()
+        self._moving = None
+        self._return_task = asyncio.create_task(self._return_loop())
+
+    async def _return_loop(self) -> None:
+        """returning -> dock -> station cycle; background so /api/state can observe it."""
+        try:
+            await self._emit(StateEvent("returning"))
+            await asyncio.sleep(self.RETURN_S)  # keeps "returning" observable
+            self._x, self._y = (float(value) for value in simmaps.SIM_STATION)
+            self._heading = 0.0
+            await self._emit_positions()
+            await self._emit(StateEvent("docked"))
+            self._start_station_cycle()
+        finally:
+            if self._return_task is asyncio.current_task():
+                self._return_task = None
 
     async def _loop(self) -> None:
         last = time.monotonic()
@@ -397,46 +511,68 @@ class SimulatedTransport:
         if rcp == "move" and isinstance(body, dict):
             act = body.get("act")
             if act in {"forward", "backward", "SpinLeft", "SpinRight", "trunAround", "stop"}:
+                self._cancel_return()  # a manual move overrides a return in progress
                 if act == "stop":
+                    # Clearing the pulse must not fake a state event: whether the robot is
+                    # idle/cleaning is reported by the robot, the pulse is the hub overlay.
                     self._moving = None
-                    await self._emit(StateEvent("idle"))
                 else:
                     self._moving = act
                     self._moving_until = time.monotonic() + self._pulse_s
-                    await self._emit(StateEvent("cleaning"))
+                    # No StateEvent("cleaning") here: a manual pulse is a *hub* overlay
+                    # (state.driving -> activity "manual"), not a robot-reported clean.
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp == "charge" and isinstance(body, dict) and body.get("act") == "go":
-            # The simulator models a return as a teleport to the dock; the UI only needs the
-            # end pose, and a real robot docks by itself.
-            self._moving = None
-            self._x, self._y = (float(value) for value in simmaps.SIM_STATION)
-            self._heading = 0.0
-            await self._emit(StateEvent("idle"))
-            await self._emit_positions()
+            # Quick teleport-dock, but keep returning -> docked -> station cycle observable
+            # exactly like a real return. The reply is sent at once; the motion is a task.
+            self._start_return()
             return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp == "clean_V2" and isinstance(body, dict):
+            act = body.get("act")
             content = body.get("content") or {}
-            if content.get("type") == "mapPoint":
-                try:
-                    x_str, y_str = str(content.get("value", "0,0")).split(",")
-                    self._x, self._y = float(x_str), float(y_str)
-                except ValueError:
-                    pass
-                await self._emit_positions()
+            clean_type = str(content.get("type") or "")
+            if act == "stop_and_return":
+                self._start_return()
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
-            if content.get("type") == "freeClean":
-                # Observable, not an oracle: stop any pulse and jump to the first selected
-                # room's centre so the UI/smoke test can see which room was cleaned first.
-                # A real robot drives and cleans every polygon; do not model a cleaning path.
-                rooms = simmaps.parse_free_clean_rooms(str(content.get("value", "")))
-                if rooms:
-                    self._moving = None
-                    self._x, self._y = (
-                        float(value) for value in simmaps.SIM_ROOM_CENTRES[rooms[0]]
-                    )
-                    await self._emit(StateEvent("cleaning"))
+            if act == "start":
+                # A manual pulse or a return must not resurrect itself on top of a clean.
+                self._cancel_return()
+                self._moving = None
+                if clean_type == "mapPoint":
+                    try:
+                        x_str, y_str = str(content.get("value", "0,0")).split(",")
+                        self._x, self._y = float(x_str), float(y_str)
+                    except ValueError:
+                        pass
                     await self._emit_positions()
+                elif clean_type == "freeClean":
+                    # Observable, not an oracle: jump to the first selected room's centre so
+                    # the UI/smoke test can see which room was cleaned first. A real robot
+                    # drives and cleans every polygon; do not model a cleaning path.
+                    rooms = simmaps.parse_free_clean_rooms(str(content.get("value", "")))
+                    if rooms:
+                        self._x, self._y = (
+                            float(value) for value in simmaps.SIM_ROOM_CENTRES[rooms[0]]
+                        )
+                        await self._emit_positions()
+                # Every clean type is observable as cleaning + a growing stats stream.
+                await self._emit(StateEvent("cleaning"))
+                self._start_stats(clean_type or "auto")
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
+        if rcp == "stationAction" and isinstance(body, dict):
+            # Raw station command body: {"act": 1, "type": 1|2|4}; the type names the cycle.
+            try:
+                action = int(body.get("type"))
+            except (TypeError, ValueError):
+                action = None
+            station_state = {
+                1: StationState.EMPTYING_DUSTBIN,
+                2: StationState.DRYING_MOP,
+                4: StationState.WASHING_MOP,
+            }.get(action)
+            if station_state is not None:
+                self._start_station_action(station_state)
+            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp == "setWorkMode" and isinstance(body, dict):
             # Our hub sends {"workMode": name}; deebot-client's typed command uses {"mode": int}.
             requested = body.get("workMode", body.get("mode"))
@@ -489,6 +625,7 @@ class RobotHub:
                 "turn_step_deg": settings.turn_step_deg,
             },
         }
+        self._activity = ActivityTracker()
         self._log: deque[dict[str, Any]] = deque(maxlen=60)
         self._subscribers: set[Any] = set()
         self._last_input = 0.0
@@ -570,6 +707,10 @@ class RobotHub:
             (CachedMapInfoEvent, "map"),
             (RoomsEvent, "rooms"),
             (WorkModeEvent, "work_mode"),
+            (StationEvent, "station_state"),
+            (StatsEvent, "stats"),
+            (ErrorEvent, "error"),
+            (AvailabilityEvent, "available"),
         ):
             self._transport.on(event_type, make(label))
 
@@ -577,8 +718,11 @@ class RobotHub:
         if label == "battery":
             self._state["battery"] = getattr(event, "battery", None) or getattr(event, "value", None)
         elif label == "state":
-            value = getattr(event, "state", event)
-            self._state["state"] = getattr(value, "value", str(value))
+            # The library reports an IntEnum (real robot), the simulator a string; the API,
+            # the activity history and stop_everything() all compare names.
+            name = robot_state_name(getattr(event, "state", event))
+            self._state["state"] = name
+            self._activity.set_robot_state(name)
         elif label == "work_mode":
             # WorkModeEvent exposes `mode: WorkMode`; older shapes used `work_mode`.
             value = getattr(event, "work_mode", None)
@@ -613,6 +757,7 @@ class RobotHub:
                 deebot = positions[0]
             if deebot is not None:
                 self._state["position"] = {"x": deebot.x, "y": deebot.y, "a": deebot.a}
+            self._recompute_at_station()
         elif label == "rooms":
             self._state["rooms"] = [getattr(r, "id", r) for r in getattr(event, "rooms", [])]
         elif label == "map":
@@ -636,7 +781,32 @@ class RobotHub:
                     "angle_deg": angle,
                     "loaded": bool(scene and scene.get("mid") == mid),
                 }
+        elif label == "station_state":
+            self._activity.set_station_state(getattr(event, "state", event))
+        elif label == "stats":
+            self._activity.set_stats(
+                getattr(event, "area", None),
+                getattr(event, "time", None),
+                getattr(event, "type", None),
+            )
+        elif label == "error":
+            self._activity.set_error(
+                getattr(event, "code", None),
+                getattr(event, "description", None),
+            )
+        elif label == "available":
+            self._activity.set_available(getattr(event, "available", None))
         await self._broadcast()
+
+    def _recompute_at_station(self) -> None:
+        """at_station is derived from the two live poses, never assumed from a command."""
+        position = self._state.get("position")
+        station = self._state.get("station")
+        if not position or not station:
+            self._activity.set_at_station(None)
+            return
+        distance = math.hypot(position["x"] - station["x"], position["y"] - station["y"])
+        self._activity.set_at_station(distance <= AT_STATION_TOLERANCE_MM)
 
     async def close(self) -> None:
         self._cancel_pulses()
@@ -652,11 +822,14 @@ class RobotHub:
         self._state["connected"] = False
         self._map_service = None
         self._state["map"] = {**self._state.get("map", {}), "loaded": False}
+        # No motion or activity survives a disconnect; the next connection fills it again.
+        self._set_driving(None)
+        self._activity.reset()
 
     # -- state / subscribers ---------------------------------------------------------
     @property
     def state(self) -> dict[str, Any]:
-        return {**self._state, "log": list(self._log)}
+        return {**self._state, "activity": self._activity.snapshot(), "log": list(self._log)}
 
     def subscribe(self, queue: asyncio.Queue[Any]) -> Any:
         self._subscribers.add(queue)
@@ -699,6 +872,15 @@ class RobotHub:
         await self._broadcast()
         return reply
 
+    def _set_driving(self, act: str | None) -> None:
+        """The only writer of the manual-driving overlay (state + activity).
+
+        Every start, supersede, stop and watchdog clear goes through here: the tracker needs
+        to see each transition so "manual" history and "since" stay honest.
+        """
+        self._state["driving"] = act
+        self._activity.set_driving(act)
+
     async def drive(self, act: str, pulses: int = 1) -> None:
         """Send one or more discrete move pulses. `stop` always wins, never throttled.
 
@@ -712,12 +894,12 @@ class RobotHub:
         if act == "stop":
             self._cancel_pulses()
             self._cancel_turn()
-            self._state["driving"] = None
+            self._set_driving(None)
             await self._send_move("stop")
             return
         self._cancel_pulses()
         count = max(1, min(int(pulses), 10))
-        self._state["driving"] = act
+        self._set_driving(act)
         self._state["error"] = None
         self._pulses = asyncio.create_task(self._pulse_loop(act, count))
 
@@ -733,7 +915,7 @@ class RobotHub:
                 await self._send_move(act)
         finally:
             if self._state.get("driving") == act:
-                self._state["driving"] = None
+                self._set_driving(None)
             await self._broadcast()
 
     async def turn(self, direction: str, degrees: float) -> None:
@@ -751,13 +933,13 @@ class RobotHub:
 
     async def _turn_loop(self, act: str, degrees: float) -> None:
         hold_s = turn_hold_ms(degrees, self.settings.turn_rate_deg_s) / 1000
-        self._state["driving"] = act
+        self._set_driving(act)
         try:
             await self._send_move(act)
             await asyncio.sleep(hold_s)
         finally:
             if self._state.get("driving") == act:
-                self._state["driving"] = None
+                self._set_driving(None)
         # Reached only when the sleep completed; a cancelled turn is stopped by whoever
         # cancelled it (drive('stop') / stop_everything() both send `move stop`).
         await self._send_move("stop")
@@ -793,7 +975,7 @@ class RobotHub:
         driving = self._state.get("driving")
         self._cancel_pulses()
         self._cancel_turn()
-        self._state["driving"] = None
+        self._set_driving(None)
         if driving:
             try:
                 await self._send_move("stop")
@@ -834,13 +1016,16 @@ class RobotHub:
         """Panic. Try the cheap one first, then the reliable one."""
         self._cancel_pulses()
         self._cancel_turn()
-        self._state["driving"] = None
+        self._set_driving(None)
         self._last_input = time.monotonic()
+        # Decide before the move-stop round trip: that reply can carry state events (the
+        # robot may report idle), and the clean must still be stopped in that case.
+        was_cleaning = self._state.get("state") in {"cleaning", "returning"}
         try:
             await self._send_move("stop")
         except Exception:  # noqa: BLE001
             _LOGGER.warning("move/stop failed", exc_info=True)
-        if self._state.get("state") in {"cleaning", "returning"}:
+        if was_cleaning:
             try:
                 await self.send("clean_V2", {"act": "stop_and_return", "content": {"type": ""}})
             except Exception:  # noqa: BLE001
@@ -860,7 +1045,7 @@ class RobotHub:
                 continue
             _LOGGER.warning("watchdog: no input for %.1fs while %s -- stopping", self.settings.watchdog_s, driving)
             self._cancel_pulses()
-            self._state["driving"] = None
+            self._set_driving(None)
             self._state["error"] = "watchdog stopped the robot (client went quiet)"
             try:
                 await self._send_move("stop")

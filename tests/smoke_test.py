@@ -1,11 +1,17 @@
-"""End-to-end smoke test against a running gateway (simulation mode is enough).
+"""End-to-end smoke test against a running simulator gateway.
 
-    ECOVACS_SIMULATE=1 .venv/bin/python -m uvicorn server.main:app --port 8766 &
-    .venv/bin/python tests/smoke_test.py http://127.0.0.1:8766
+    ./start.sh --simulate --port 8790 &                              # terminal 1
+    .venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # terminal 2
 
 What it proves, in order: the hub connects, the WS hands out the drive lease, a drive
 command reaches the transport, releasing actually stops, the dead-man watchdog fires when
-the client goes silent, and a second client cannot drive.
+the client goes silent, and a second client cannot drive. The current-activity view is
+covered too: robot/station state, the manual-driving overlay, stats, the station cycle and
+the activity history.
+
+SAFETY: this suite sends drive/clean/charge commands. It refuses to run unless the server
+reports `simulated: true` (checked with a read-only GET before any command is sent), so it
+cannot command the real robot by accident. Start the simulator with `--simulate`.
 """
 
 from __future__ import annotations
@@ -20,11 +26,14 @@ import aiohttp
 class Checker:
     def __init__(self) -> None:
         self.failed = 0
+        self.passed = 0
 
     def expect(self, name: str, condition: bool, detail: str = "") -> None:
         mark = "ok  " if condition else "FAIL"
         print(f"  [{mark}] {name}{(' — ' + detail) if detail and not condition else ''}")
-        if not condition:
+        if condition:
+            self.passed += 1
+        else:
             self.failed += 1
 
 
@@ -49,6 +58,18 @@ async def drain(ws: aiohttp.ClientWebSocketResponse, seconds: float) -> list[dic
 async def main(base: str) -> int:
     check = Checker()
     async with aiohttp.ClientSession() as session:
+        # SAFETY: this suite sends drive/clean/charge commands. Only ever run it against the
+        # simulator — do a read-only GET first and refuse anything that is not a connected
+        # simulator, before a single command is sent.
+        preflight = await read_state(session, base)
+        if preflight.get("simulated") is not True or preflight.get("connected") is not True:
+            print(
+                f"REFUSING to run against {base}: not a connected simulator "
+                f"(simulated={preflight.get('simulated')!r}, "
+                f"connected={preflight.get('connected')!r}). "
+                "Start one with ./start.sh --simulate --port 8790 and pass its URL."
+            )
+            return 2
         print("connect")
         async with session.post(f"{base}/api/connect") as resp:
             check.expect("POST /api/connect", resp.status == 200, str(resp.status))
@@ -66,6 +87,54 @@ async def main(base: str) -> int:
             "station position known",
             station.get("x") is not None and station.get("y") is not None,
             str(station),
+        )
+
+        print("activity: initial state")
+        robot_states = {
+            "idle", "cleaning", "returning", "docked", "paused", "error", "manual", "unknown",
+        }
+        station_states = {
+            "idle", "emptying_dustbin", "washing_mop", "drying_mop", "unknown",
+        }
+        activity = state.get("activity") or {}
+        robot_activity = activity.get("robot") or {}
+        station_activity = activity.get("station") or {}
+        check.expect(
+            "activity present",
+            isinstance(state.get("activity"), dict),
+            str(state.get("activity")),
+        )
+        check.expect(
+            "activity robot state is a known name",
+            robot_activity.get("state") in robot_states,
+            str(robot_activity),
+        )
+        check.expect(
+            "state.state is a name, not a number",
+            isinstance(robot_activity.get("state"), str)
+            and isinstance(state.get("state"), str)
+            and state.get("state") in robot_states,
+            f"state.state={state.get('state')!r}",
+        )
+        check.expect(
+            "activity station state is a known name",
+            station_activity.get("state") in station_states,
+            str(station_activity),
+        )
+        check.expect(
+            "activity available",
+            activity.get("available") is True,
+            str(activity.get("available")),
+        )
+        check.expect(
+            "robot is not at the station initially",
+            robot_activity.get("at_station") is False,
+            str(robot_activity.get("at_station")),
+        )
+        check.expect(
+            "activity history records the start",
+            len(activity.get("history") or []) >= 1,
+            str(activity.get("history")),
         )
 
         print("map")
@@ -210,6 +279,105 @@ async def main(base: str) -> int:
                 str(charge_bodies[-2:]),
             )
 
+            print("activity: charge docks the robot and runs the station cycle")
+            busy_station = {"emptying_dustbin", "washing_mop", "drying_mop"}
+            activity = {}
+            robot_activity = {}
+            station_activity = {}
+            for _ in range(40):
+                activity = (await read_state(session, base)).get("activity") or {}
+                robot_activity = activity.get("robot") or {}
+                station_activity = activity.get("station") or {}
+                if (
+                    robot_activity.get("state") == "docked"
+                    and station_activity.get("state") in busy_station
+                ):
+                    break
+                await asyncio.sleep(0.2)
+            check.expect(
+                "charge reports the robot docked",
+                robot_activity.get("state") == "docked",
+                str(robot_activity),
+            )
+            check.expect(
+                "charge starts a station busy state",
+                station_activity.get("state") in busy_station,
+                str(station_activity),
+            )
+            check.expect(
+                "at_station becomes true once docked",
+                robot_activity.get("at_station") is True,
+                str(robot_activity.get("at_station")),
+            )
+            history = activity.get("history") or []
+            check.expect(
+                "activity history records station transitions",
+                any(
+                    entry.get("who") == "station" and entry.get("state") in busy_station
+                    for entry in history
+                ),
+                str(history[:4]),
+            )
+            for _ in range(40):
+                activity = (await read_state(session, base)).get("activity") or {}
+                station_activity = activity.get("station") or {}
+                if station_activity.get("state") == "idle":
+                    break
+                await asyncio.sleep(0.2)
+            check.expect(
+                "station returns to idle after the charge cycle",
+                station_activity.get("state") == "idle",
+                str(station_activity),
+            )
+
+            print("activity: raw stationAction runs the named station state")
+            await ws.send_json(
+                {"type": "raw", "rcp": "stationAction", "body": {"act": 1, "type": 1}}
+            )
+            activity = {}
+            station_activity = {}
+            for _ in range(30):
+                await asyncio.sleep(0.1)
+                activity = (await read_state(session, base)).get("activity") or {}
+                station_activity = activity.get("station") or {}
+                if station_activity.get("state") == "emptying_dustbin":
+                    break
+            check.expect(
+                "raw stationAction shows emptying_dustbin",
+                station_activity.get("state") == "emptying_dustbin",
+                str(station_activity),
+            )
+            history = activity.get("history") or []
+            check.expect(
+                "raw stationAction records a history entry",
+                bool(history)
+                and history[0].get("who") == "station"
+                and history[0].get("state") == "emptying_dustbin",
+                str(history[:3]),
+            )
+            for _ in range(40):
+                activity = (await read_state(session, base)).get("activity") or {}
+                station_activity = activity.get("station") or {}
+                if station_activity.get("state") == "idle":
+                    break
+                await asyncio.sleep(0.2)
+            check.expect(
+                "raw stationAction returns to idle",
+                station_activity.get("state") == "idle",
+                str(station_activity),
+            )
+            history = activity.get("history") or []
+            check.expect(
+                "history is newest first and capped at 12",
+                all(
+                    (history[index].get("ts") or 0) >= (history[index + 1].get("ts") or 0)
+                    for index in range(len(history) - 1)
+                )
+                and len(history) <= 12,
+                f"{len(history)} entries: "
+                f"{[(entry.get('who'), entry.get('state')) for entry in history[:4]]}",
+            )
+
             print("room clean: an active pulse is interrupted, then freeClean")
             await ws.send_json({"type": "drive", "act": "forward", "pulses": 5})
             await asyncio.sleep(0.5)
@@ -218,6 +386,19 @@ async def main(base: str) -> int:
                 "manual pulse is running before the room clean",
                 busy_room.get("driving") == "forward",
                 str(busy_room.get("driving")),
+            )
+            busy_activity = busy_room.get("activity") or {}
+            busy_robot = busy_activity.get("robot") or {}
+            busy_stats = busy_robot.get("stats")
+            check.expect(
+                "manual drive shows as manual activity",
+                busy_robot.get("state") == "manual",
+                str(busy_robot),
+            )
+            check.expect(
+                "manual drive detail is the running act",
+                busy_robot.get("detail") == "forward",
+                str(busy_robot.get("detail")),
             )
             await ws.send_json({"type": "rooms", "rooms": [2], "count": 1})
             room_centre = (5800, 3000)  # simulator room 2 "Kitchen"
@@ -263,6 +444,53 @@ async def main(base: str) -> int:
                 "room clean payload is exact",
                 expected_free_clean in free_clean_bodies,
                 str(free_clean_bodies[-2:]),
+            )
+
+            print("activity: the clean is observable in the activity payload")
+            cleaned_activity = {}
+            cleaned_stats = None
+            for _ in range(40):
+                cleaned_activity = (await read_state(session, base)).get("activity") or {}
+                cleaned_stats = (cleaned_activity.get("robot") or {}).get("stats")
+                if (
+                    isinstance(cleaned_stats, dict)
+                    and cleaned_stats.get("type") == "freeClean"
+                    and cleaned_stats != busy_stats
+                ):
+                    break
+                await asyncio.sleep(0.2)
+            cleaned_robot = cleaned_activity.get("robot") or {}
+            check.expect(
+                "room clean shows robot cleaning activity",
+                cleaned_robot.get("state") == "cleaning",
+                str(cleaned_robot.get("state")),
+            )
+            check.expect(
+                "room clean clears the manual overlay",
+                cleaned_robot.get("state") != "manual"
+                and cleaned_robot.get("detail") is None,
+                str(cleaned_robot),
+            )
+            check.expect(
+                "stats arrive while cleaning",
+                isinstance(cleaned_stats, dict)
+                and cleaned_stats.get("type") == "freeClean"
+                and isinstance(cleaned_stats.get("area"), (int, float))
+                and isinstance(cleaned_stats.get("time"), (int, float)),
+                str(cleaned_stats),
+            )
+            check.expect(
+                "station is idle while the robot cleans",
+                (cleaned_activity.get("station") or {}).get("state") == "idle",
+                str(cleaned_activity.get("station")),
+            )
+            cleaned_history = cleaned_activity.get("history") or []
+            check.expect(
+                "newest history entry is the robot cleaning transition",
+                bool(cleaned_history)
+                and cleaned_history[0].get("who") == "robot"
+                and cleaned_history[0].get("state") == "cleaning",
+                str(cleaned_history[:3]),
             )
 
             print("multi-room clean: one freeClean value with a pair per room")
@@ -311,6 +539,12 @@ async def main(base: str) -> int:
             await asyncio.sleep(0.6)
             busy = await read_state(session, base)
             check.expect("sequence running", busy.get("driving") == "forward", str(busy.get("driving")))
+            busy_robot = (busy.get("activity") or {}).get("robot") or {}
+            check.expect(
+                "manual overlay shows in activity during a sequence",
+                busy_robot.get("state") == "manual" and busy_robot.get("detail") == "forward",
+                str(busy_robot),
+            )
 
             print("second client is read-only")
             async with session.ws_connect(f"{base}/ws") as ws2:
@@ -332,14 +566,32 @@ async def main(base: str) -> int:
                 after_close.get("driving") is None,
                 str(after_close.get("driving")),
             )
+            check.expect(
+                "activity leaves manual when the sequence is cancelled",
+                ((after_close.get("activity") or {}).get("robot") or {}).get("state")
+                != "manual",
+                str((after_close.get("activity") or {}).get("robot")),
+            )
             async with session.post(f"{base}/api/stop") as resp:
                 check.expect("POST /api/stop", resp.status == 200, str(resp.status))
+            final = await read_state(session, base)
+            final_activity = final.get("activity") or {}
+            check.expect(
+                "simulated/connected flags unchanged",
+                final.get("simulated") is True and final.get("connected") is True,
+                f"simulated={final.get('simulated')} connected={final.get('connected')}",
+            )
+            check.expect(
+                "robot availability stays true",
+                final_activity.get("available") is True,
+                str(final_activity.get("available")),
+            )
 
     print()
     if check.failed:
-        print(f"{check.failed} check(s) failed")
+        print(f"{check.failed} check(s) failed, {check.passed} passed")
         return 1
-    print("all checks passed")
+    print(f"all {check.passed} checks passed")
     return 0
 
 

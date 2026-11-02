@@ -216,12 +216,60 @@ So: `1,3;1,7` means "room 3 once, then room 7 once".
 | map info | `getMapInfo_V2` | `{"mid":"<mid>","type":"0"}` | **V2**; `type` is required (`20011` without it). Base64+zstd JSON of **vector layers in millimetres** — no bitmap |
 | room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2**; `ar` = rooms, also `vw`/`mw` = virtual walls / no-mop zones. Base64+zstd JSON of room records, no polygons |
 | clean trace | `getMapTrace` | `{"pointCount":200,"traceStart":0}` | base64+zstd 5-byte points; not the floorplan |
+| work state (robot + station) | `getWorkState` | — | 📖 wired in the T90 `twunby` profile; pushes `onWorkState`; see the mapping below. **Not hardware-verified in this session** (robot not contacted) |
+| station state only | `getStationState` | — | 📖 exists in the library (`OnStationState`), but **not wired by the `twunby` profile**; T90 support ❓ |
+| clean stats | `getStats` | — | 📖 pushes `onStats`; `area`, `time`, `type` exactly as reported. Units are library-derived (see below), unverified on this hardware |
+| error | `getError` | — | 📖 `ErrorEvent(code, description)`; a non-zero code is mapped through the library's error-code table |
 | old map endpoints | `getMajorMap`, `getMapSubSet`, `getMapImage` | | ❌ `20003` on T90 |
 | minor map | `getMinorMap` | `{"mid":"<mid>","type":"ol","pieceIndex":0}` | ❌ `20005 get minor map fail`; no major/minor capability in the T90 profile |
 
 The V1 map endpoints return `rcp not support` on this generation — anything that renders a map
 must go through the `_V2` family. The floorplan is vector data; see
 [`map-format.md`](map-format.md) for every field and the decoder.
+
+#### Activity events: work state, station, stats, errors
+
+The "current activity" view (M5) reads four more event families. **Everything in this block is
+library-derived** from `deebot-client` **18.7.0**, class `twunby`, and was **not
+hardware-verified in this session** — the robot was not contacted (the owner has not confirmed
+real-robot commands yet), so the gateway and the panel were exercised against `--simulate` only.
+
+The T90 profile (`deebot_client/hardware/twunby.py`) wires these as
+`state=CapabilityEvent(StateEvent, [GetChargeState(), GetWorkState()])`,
+`station.state=CapabilityEvent(StationEvent, [GetWorkState()])`,
+`stats.clean=CapabilityEvent(StatsEvent, [GetStats()])`,
+`error=CapabilityEvent(ErrorEvent, [GetError()])` and
+`availability=CapabilityEvent(AvailabilityEvent, [GetBattery(is_available_check=True)])`.
+Subscribing is enough: deebot-client's `EventBus` issues the profile's refresh commands on the
+first subscription, so this repository adds **no polling loop and no new RCP calls** of its own.
+
+The robot pushes `onWorkState` (`deebot_client/messages/json/work_state.py`), whose
+`robotState.state` × `stationState.state` pair is mapped to the two event families:
+
+| `stationState.state` | robot event (`StateEvent`) | station event (`StationEvent`) |
+|---|---|---|
+| `idle` | `robotState.state` `idle` → none; `cleaning` → `CLEANING` | `IDLE` |
+| `goCharging` | `RETURNING` | `IDLE` |
+| `goEmptying` | `RETURNING` | `IDLE` |
+| `emptying` | `DOCKED` | `EMPTYING_DUSTBIN` |
+| `washing` | `DOCKED` | `WASHING_MOP` |
+| `drying` | `DOCKED` | `DRYING_MOP` |
+
+Only the `robotState.state` values `idle` and `cleaning` are recognised; any other pair is
+ignored. When `data.paused == 1` the robot event is overridden to `PAUSED` (the station event is
+still emitted). The station enum is `0 IDLE, 1 EMPTYING_DUSTBIN, 2 WASHING_MOP, 3 DRYING_MOP`.
+
+`onStats` (`deebot_client/messages/json/stats.py`) notifies
+`StatsEvent(area, time, type)` with the payload fields copied verbatim; the library does not
+convert them. deebot-client's Home Assistant integration presents `area` as m² and `time` as
+minutes, so that is what this repo labels them — **the units themselves are unverified on this
+hardware**. `getStats` is the refresh command; `onStats` is the push.
+
+`getError` answers with a `code` list; the library takes the last code, maps it through its
+error table and notifies `ErrorEvent(error, description)` (also `StateEvent(ERROR)` for
+non-zero codes). `getStationState`/`onStationState` exists in the library
+(`state`, plus `content.type`/`content.motionState` for emptying/drying) but the T90 kernel
+profile does not use it.
 
 ---
 

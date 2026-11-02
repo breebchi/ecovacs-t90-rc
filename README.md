@@ -30,6 +30,7 @@ robot allows, and the browser talks to it over a WebSocket.
 | **Clean rooms (manual)** | `clean_V2` with `content.type = freeClean`, `value = "1,3;1,7"` — one-click escape hatch, no tap confirmation |
 | **Vacuum only / mop only / both** | `setWorkMode` |
 | **Start a full clean** | `clean_V2` with `content.type = auto` |
+| **See what it is doing** | view-only **Current activity** panel: robot + base-station state, live clean stats, timers and recent transitions. It sends nothing and adds no endpoint — the library's T90 profile already fetches `getWorkState`/`getStats`/`getError` and receives the `onWorkState`/`onStats` pushes |
 | **Anything else** | a raw RCP box — any command the app can send, you can send |
 
 Measured on a T90 PRO OMNI, and used by the UI:
@@ -158,9 +159,51 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## Using it
 
+### Current activity (M5)
+
+A view-only panel directly under the banner and above the map answers "what is the robot doing
+and what is the base station doing?". It never sends anything, adds no endpoint and works in a
+read-only tab.
+
+- **Robot card** — `Idle`, `Cleaning`, `Returning to station`, `Charging` (docked, and
+  `Fully charged` at 100%), `Docked` (docked but away from the station), `Paused`, `Error`,
+  `Manual drive` or `Unknown`, with a state-coloured badge, a detail line and a live
+  `for 12s` / `for 3m 05s` timer. The detail names the room under the robot, and shows
+  `vacuum · 12.4 m² · 4 min` while cleaning, the distance to the station while returning, the
+  battery while docked/idle, and the running act while manual.
+- **Base station card** — `Idle`, `Emptying dust bin`, `Washing mop`, `Drying mop` (or
+  `Unknown`), a robot-docked/away detail and its own timer.
+- **Recent activity** — the last 8 effective-state transitions, newest first, rendered as
+  `21:20:06 · Robot started cleaning` / `21:20:13 · Station started drying mop`. The gateway
+  keeps the newest 12.
+- **Header badge** — `live`, `offline` (the websocket is gone) or `robot unreachable`
+  (`AvailabilityEvent` false). In the second and third cases both cards switch to `Offline` /
+  `Unreachable` with their timers hidden — a stale "Charging · for 6s" is never shown as if it
+  were live. The transition history is kept, because those things did happen.
+
+Data sources, all read-only: `getWorkState` and the robot's `onWorkState` push (robot
+`idle`/`cleaning`/`returning`/`docked`/`paused`/`error`, and the base station's
+`idle`/`emptying_dustbin`/`washing_mop`/`drying_mop`), `getStats` and the `onStats` push
+(`area`, `time`, `type`), `getError`, and the library's availability event. The hub
+subscribes to those events and includes an `activity` object in `GET /api/state` and every WS
+state frame; the page issues no request of its own — timers are rendered from `since` by one
+1 s interval. The exact JSON shape is in
+[`docs/activity-view-plan.md`](docs/activity-view-plan.md).
+
+The simulator models it, so the panel is demonstrable with no account and nothing moves: a
+clean starts `cleaning` plus a growing `onStats`-like stream (one tick every 2.5 s),
+`charge` / `stop_and_return` runs `returning → docked → emptying dust bin (1.5 s) → washing
+mop (1.5 s) → drying mop (2.5 s) → idle`, and a raw `stationAction` runs its named state for
+~3 s then idles. Manual pulses show as `Manual drive` while `state.driving` is set.
+
+**Real-robot push is not yet verified — the robot was not contacted in this milestone.**
+Whether the T90 actually pushes `onWorkState`/`onStats`, and what `getStats`' area/time units
+are on this hardware, is open (see the roadmap). Everything above was verified against
+`--simulate` only.
+
 ### The map
 
-The top panel draws the floorplan as soon as the gateway connects. It is **vector data in
+The map panel draws the floorplan as soon as the gateway connects. It is **vector data in
 millimetres**, not a bitmap: the outline and room polygons come from `getMapInfo_V2`, the
 names/centres from `getMapSet_V2`, and the robot marker/heading updates from the state stream.
 The viewport transform is a simple fit + y-flip (the map `angle` is applied too); no pixel
@@ -377,16 +420,21 @@ joystick's command builder out of the APK — not for shipping a modded app.
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 67 unit tests
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 102 unit tests
 ./start.sh --simulate --port 8790 &                              # then:
-.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 39 end-to-end checks
+.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 66 end-to-end checks
 ```
+
+The smoke test refuses to run unless the server reports `simulated: true` (a read-only GET
+first, before any command is sent), so it cannot command the real robot by accident.
 
 Unit tests cover the credential-file guarantees, the `login2`/risk-verify state machine, the
 map-payload decoder, the gateway's map loader/disk cache (synthetic zstd payloads, so no real
 floor plan is committed), the simulator's room centres and multi-room `freeClean` parser,
-and the browser viewport transform. The transform tests run the same `web/viewport.js` the UI
-loads, through
+the pure activity model (35 tests: state-name normalization from the library's IntEnums, ints
+and strings; the manual-driving overlay and exactly which transitions history records; history
+order and the 12-entry cap; `since` restarts; stats/error/availability; reset) and the browser
+viewport transform. The transform tests run the same `web/viewport.js` the UI loads, through
 Node (`node --test tests/viewport.test.js`, also invoked by `tests/test_viewport.py`; skipped
 without Node 18+), and check the forward/inverse pair for map angles 0/90/180/270 plus
 point-in-bounds and room hit testing: gap/outside points, boundary-inclusive edges, and
@@ -395,14 +443,37 @@ simulator and covers connecting, the map endpoint, the drive lease, a pulse roun
 halting motion, a `mapPoint` round trip, a return-to-station round trip, single- and
 multi-room `freeClean` cleans (exact bodies with one pair per room, room-centre end pose,
 pulse interruption), a driver disconnect cancelling a sequence, read-only rejection, lease
-takeover and panic stop.
+takeover and panic stop — plus the activity view: initial robot/station states and
+availability, the manual overlay during a pulse and its removal afterwards, live stats after a
+room clean, the charge / `stop_and_return` station cycle (docked, a busy station state, then
+idle, with `at_station` true), raw `stationAction`, history ordering/cap and unchanged
+connected/simulated flags.
+
+There is also a headless-Chrome check of the *rendered* panel (43 checks, needs Google Chrome):
+`.tmp/m5_activity_check.py <url>`. It asserts the panel sits between the banner and the map, the
+robot label is `Idle` at the start and `Cleaning` after a clean started through Room mode, the
+timers match `for Ns` and tick, the history rows carry `HH:MM:SS` timestamps (including
+`Robot started cleaning`), the station label goes `Emptying dust bin` / `Washing mop` /
+`Drying mop` on charge and back to `Idle`, a second read-only tab renders the same panel, and
+closing the socket shows `offline` with both cards switched to `Offline`, their timers hidden
+and the history still visible. Screenshots are written to `.tmp/m5-activity-*.png`. The harness
+and its screenshots live in `.tmp/` and are gitignored.
 
 ---
 
 ## Roadmap
 
+- **next** — verify the activity feed on the real robot (the one open item of M5): does the T90
+  push `onWorkState`/`onStats`, what are `getStats`' area/time units, does `charge` /
+  `stop_and_return` really run the emptying → washing → drying station cycle as modelled, and
+  does `getStationState` work? Today all of that is library-derived and simulator-verified only.
 - **next** — find out whether a rotation smaller than ~200° is reachable (a speed or duration
   field the app may send); a ~200° step is coarse for manual positioning.
+- **done** — current activity view (M5): view-only robot/base-station cards, live stats,
+  timers, recent-transition history, read-only and offline states, a deterministic simulator
+  model and a headless-browser check. Simulator-only — **real-robot push not yet verified (the
+  robot was not contacted in this milestone)**; the plan and open questions are in
+  [`docs/activity-view-plan.md`](docs/activity-view-plan.md).
 - **done** — map view M4 (room taps): Point/Room mode, multi-room tap selection with a
   per-room count and the robot's actual work mode, dry-run/read-only, and an observable
   simulator. M1–M4 results are in [`docs/map-view-plan.md`](docs/map-view-plan.md); the
@@ -438,6 +509,7 @@ takeover and panic stop.
 ```text
 start.sh              prepare + start (idempotent; --simulate, --login, --port)
 server/hub.py         the brain: single MQTT writer, pulse queue, watchdog, throttling
+server/activity.py    pure "what is it doing?" model: state names, manual overlay, history
 server/main.py        FastAPI HTTP + WebSocket seam (the stable contract for a rewrite)
 server/auth.py        the 1013 workaround: v2 login2 + emailed risk verification
 server/env.py         tiny `.env` reader for local credentials (no dependencies)
@@ -449,9 +521,10 @@ web/                  dependency-free UI: map canvas, point/room modes, pad, spo
 web/viewport.js       forward/inverse map viewport transform (also unit-tested under Node)
 tools/login.py        one-time interactive login
 tools/probe.py        protocol probe: devices, dump, mapdump, step, move, goto, rooms, raw, stop
-tests/                unit tests + end-to-end suite
+tests/                unit tests + end-to-end suite (tests/test_activity.py: activity model)
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
 docs/findings.md      measurements on real hardware, and how to take more
 docs/map-format.md    measured V2 map payload schema + the two map answers (M1)
 docs/map-view-plan.md milestones: M1 data, M2 map view, M3 click-to-go, M4 room taps
+docs/activity-view-plan.md  current-activity view (M5): contract, simulator, open questions
 ```

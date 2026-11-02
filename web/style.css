@@ -318,3 +318,121 @@ kbd {
   border-radius: 4px;
   padding: 1px 5px;
 }
+
+/* ---- current activity (view-only) ---- */
+.activity-panel { margin-bottom: 14px; }
+.activity-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.activity-head h2 { margin: 0; }
+#activity-updated { text-transform: lowercase; }
+
+.activity-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.activity-card {
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.activity-history-card { grid-column: 1 / -1; }
+.activity-card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.activity-card-label {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .7px;
+}
+.activity-card-head .badge { margin-left: auto; }
+.activity-main { font-size: 20px; font-weight: 600; line-height: 1.2; letter-spacing: .2px; }
+.activity-detail {
+  margin-top: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.activity-timer {
+  margin-top: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-timer[hidden] { display: none; }
+
+.activity-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  max-height: 190px;
+  overflow: auto;
+}
+.activity-history li { padding: 3px 0; border-bottom: 1px solid #182129; overflow-wrap: anywhere; }
+.activity-history li:last-child { border-bottom: 0; }
+.activity-history-time { color: var(--muted); }
+.activity-history-empty { color: var(--muted); }
+
+/* state colours: robot card + badge (classes set by renderActivity in app.js) */
+.activity-card.state-cleaning { border-color: rgba(53, 208, 186, .55); }
+.activity-card.state-cleaning .activity-main { color: var(--accent); }
+.activity-badge.state-cleaning { border-color: var(--accent); color: var(--accent); }
+
+.activity-card.state-returning { border-color: rgba(139, 185, 232, .55); }
+.activity-card.state-returning .activity-main { color: #8bb9e8; }
+.activity-badge.state-returning { border-color: #8bb9e8; color: #8bb9e8; }
+
+.activity-card.state-manual { border-color: rgba(232, 134, 60, .55); }
+.activity-card.state-manual .activity-main { color: var(--warn); }
+.activity-badge.state-manual { border-color: var(--warn); color: var(--warn); }
+
+.activity-card.state-error { border-color: var(--danger); background: #2a1714; }
+.activity-card.state-error .activity-main { color: #ff8a7a; }
+.activity-badge.state-error { border-color: var(--danger); color: var(--danger); }
+
+.activity-card.state-idle .activity-main { color: var(--text); }
+.activity-badge.state-idle { color: var(--muted); }
+
+.activity-card.state-docked { border-color: rgba(78, 201, 123, .5); }
+.activity-card.state-docked .activity-main { color: var(--ok); }
+.activity-badge.state-docked { border-color: var(--ok); color: var(--ok); }
+
+.activity-card.state-paused,
+.activity-card.state-warn { border-color: rgba(232, 134, 60, .45); }
+.activity-card.state-paused .activity-main { color: var(--warn); }
+.activity-badge.state-paused { border-color: var(--warn); color: var(--warn); }
+
+.activity-card.state-unknown { border-style: dashed; }
+.activity-card.state-unknown .activity-main,
+.activity-badge.state-unknown { color: var(--muted); }
+
+/* stale data: the socket is gone, or the gateway cannot reach the robot */
+.activity-card.state-offline { border-style: dashed; border-color: rgba(229, 80, 63, .45); }
+.activity-card.state-offline .activity-main { color: var(--danger); }
+.activity-badge.state-offline { border-color: var(--danger); color: var(--danger); }
+
+.activity-card.state-unreachable { border-style: dashed; border-color: rgba(232, 134, 60, .5); }
+.activity-card.state-unreachable .activity-main { color: var(--warn); }
+.activity-badge.state-unreachable { border-color: var(--warn); color: var(--warn); }
+
+/* state colours: base station card + badge */
+.activity-card.state-emptying_dustbin { border-color: rgba(232, 134, 60, .5); }
+.activity-card.state-emptying_dustbin .activity-main { color: var(--warn); }
+.activity-badge.state-emptying_dustbin { border-color: var(--warn); color: var(--warn); }
+
+.activity-card.state-washing_mop { border-color: rgba(139, 185, 232, .55); }
+.activity-card.state-washing_mop .activity-main { color: #8bb9e8; }
+.activity-badge.state-washing_mop { border-color: #8bb9e8; color: #8bb9e8; }
+
+.activity-card.state-drying_mop { border-color: rgba(53, 208, 186, .5); }
+.activity-card.state-drying_mop .activity-main { color: var(--accent); }
+.activity-badge.state-drying_mop { border-color: var(--accent); color: var(--accent); }
+
+@media (max-width: 900px) {
+  .activity-grid { grid-template-columns: 1fr; }
+  .activity-history-card { grid-column: auto; }
+}

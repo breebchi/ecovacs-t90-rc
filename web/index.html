@@ -20,6 +20,44 @@
 
 <div class="banner info" id="banner"></div>
 
+<!-- ---------------- current activity (view-only) ---------------- -->
+<section class="panel activity-panel" aria-label="Current activity">
+  <div class="activity-head">
+    <h2>Current activity</h2>
+    <span class="badge activity-updated" id="activity-updated" title="live activity from the state frames">—</span>
+  </div>
+  <div class="activity-grid">
+    <article class="activity-card state-unknown" data-activity-card="robot">
+      <div class="activity-card-head">
+        <span class="activity-card-label">Robot</span>
+        <span class="badge activity-badge" id="activity-robot-badge">—</span>
+      </div>
+      <div class="activity-main" id="activity-robot-main">—</div>
+      <div class="activity-detail" id="activity-robot-detail">—</div>
+      <div class="activity-timer" id="activity-robot-timer" hidden></div>
+    </article>
+
+    <article class="activity-card state-unknown" data-activity-card="station">
+      <div class="activity-card-head">
+        <span class="activity-card-label">Base station</span>
+        <span class="badge activity-badge" id="activity-station-badge">—</span>
+      </div>
+      <div class="activity-main" id="activity-station-main">—</div>
+      <div class="activity-detail" id="activity-station-detail">—</div>
+      <div class="activity-timer" id="activity-station-timer" hidden></div>
+    </article>
+
+    <article class="activity-card activity-history-card">
+      <div class="activity-card-head">
+        <span class="activity-card-label">Recent activity</span>
+      </div>
+      <ul class="activity-history" id="activity-history">
+        <li class="activity-history-empty">No activity yet</li>
+      </ul>
+    </article>
+  </div>
+</section>
+
 <!-- ---------------- map ---------------- -->
 <section class="panel map-panel">
   <div class="map-head">

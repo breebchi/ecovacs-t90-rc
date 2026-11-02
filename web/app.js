@@ -39,6 +39,10 @@ function connect() {
 
   socket.onclose = () => {
     setBadge("conn-badge", "offline", "bad");
+    // The hub does not broadcast after close(), so the socket is the offline signal. Persist
+    // it in lastState as well: the 1 s clock reads lastState and must not re-show stale timers.
+    lastState = { ...(lastState || {}), connected: false };
+    renderActivity(lastState);
     clearSelection();
     release();
     setTimeout(connect, retryMs);
@@ -94,6 +98,7 @@ function setDriver(value) {
 function renderState(s) {
   lastState = s;
   maybeLoadMap(s);
+  renderActivity(s);
   $("device-name").textContent = s.device?.name
     ? `${s.device.name} · ${s.device.class ?? "?"}`
     : "not connected";
@@ -192,6 +197,374 @@ function escapeHtml(s) {
 function escapeAttr(s) { return escapeHtml(s); }
 
 // ---------------------------------------------------------------------------------
+// current activity (view-only)
+// ---------------------------------------------------------------------------------
+/* The gateway adds an "activity" key to every state frame and to GET /api/state (see
+ * .tmp/activity-contract.md). This panel only reads it: no controls, no new requests, and
+ * no dependency on being the driver — an observer tab sees exactly the same view. */
+const ACTIVITY_ROBOT_LABELS = {
+  idle: "Idle",
+  cleaning: "Cleaning",
+  returning: "Returning to station",
+  docked: "Docked",
+  paused: "Paused",
+  error: "Error",
+  manual: "Manual drive",
+  unknown: "Unknown",
+};
+const ACTIVITY_STATION_LABELS = {
+  idle: "Idle",
+  emptying_dustbin: "Emptying dust bin",
+  washing_mop: "Washing mop",
+  drying_mop: "Drying mop",
+  unknown: "Unknown",
+};
+const ACTIVITY_MANUAL_TEXT = {
+  forward: "moving forward",
+  backward: "moving backward",
+  turnLeft: "turning left",
+  turnRight: "turning right",
+  turnAround: "turning around",
+};
+const ACTIVITY_HISTORY_PHRASES = {
+  idle: "idle",
+  cleaning: "cleaning",
+  returning: "returning to station",
+  docked: "docked",
+  paused: "paused",
+  error: "error",
+  manual: "manual drive",
+  emptying_dustbin: "emptying dust bin",
+  washing_mop: "washing mop",
+  drying_mop: "drying mop",
+  unknown: "unknown",
+};
+
+/* CSS class-safe token for a state name ("emptying_dustbin" stays valid in a selector). */
+function activityStateToken(value) {
+  const token = String(value ?? "unknown")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "");
+  return token || "unknown";
+}
+
+/* Only states the contract defines are shown as-is; anything else is "unknown". */
+function activityKnownState(states, value) {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(states, value)
+    ? value
+    : "unknown";
+}
+
+/* HH:MM:SS in the browser's local time, for the history rows. */
+function activityClock(ts) {
+  const seconds = Number(ts);
+  if (!Number.isFinite(seconds)) return "--:--:--";
+  const date = new Date(seconds * 1000);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/* One decimal at most ("12.4", "4"), null for a non-numeric stat. */
+function activityStatText(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  return String(Number(number.toFixed(1)));
+}
+
+/* "for 12s" / "for 3m 05s" from an epoch-seconds "since"; null when since is unknown. */
+function activityDurationText(since) {
+  if (since == null) return null;
+  const started = Number(since);
+  if (!Number.isFinite(started)) return null;
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - started));
+  if (elapsed < 60) return `for ${elapsed}s`;
+  const minutes = Math.floor(elapsed / 60);
+  return `for ${minutes}m ${String(elapsed % 60).padStart(2, "0")}s`;
+}
+
+function activityDistanceMm(state) {
+  const position = state?.position;
+  const station = state?.station;
+  if (!position || !station) return null;
+  if (![position.x, position.y, station.x, station.y].every(Number.isFinite)) return null;
+  return Math.hypot(position.x - station.x, position.y - station.y);
+}
+
+/* The room under the robot, using the same roomAtPoint() as the map readout. */
+function activityRoomName(state) {
+  const position = state?.position;
+  if (!mapScene || !position) return null;
+  if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return null;
+  const room = roomAtPoint(mapScene, position.x, position.y);
+  if (!room) return null;
+  if (room.name) return room.name;
+  return room.room_id != null ? `room ${room.room_id}` : null;
+}
+
+function activityRobotLabel(robotState, battery, atStation) {
+  if (robotState === "docked") {
+    if (atStation !== true) return "Docked";
+    return Number(battery) === 100 ? "Fully charged" : "Charging";
+  }
+  return ACTIVITY_ROBOT_LABELS[robotState] || "Unknown";
+}
+
+function activityRobotDetail(state, robot, robotState) {
+  const parts = [];
+  const room = activityRoomName(state);
+  switch (robotState) {
+    case "cleaning": {
+      if (state?.work_mode) parts.push(String(state.work_mode));
+      const stats = robot.stats || null;
+      if (stats) {
+        const area = activityStatText(stats.area);
+        if (area != null) parts.push(`${area} m²`);
+        const minutes = activityStatText(stats.time);
+        if (minutes != null) parts.push(`${minutes} min`);
+      }
+      if (room) parts.push(`in ${room}`);
+      break;
+    }
+    case "returning": {
+      const distance = activityDistanceMm(state);
+      if (distance != null) parts.push(`${(distance / 1000).toFixed(1)} m to station`);
+      break;
+    }
+    case "error": {
+      const error = robot.error || null;
+      if (error) {
+        if (error.code != null) parts.push(`error ${error.code}`);
+        if (error.description) parts.push(String(error.description));
+      }
+      break;
+    }
+    case "manual": {
+      const act = robot.detail == null ? null : String(robot.detail);
+      if (act) parts.push(ACTIVITY_MANUAL_TEXT[act] || `manual drive (${act})`);
+      if (room) parts.push(`in ${room}`);
+      break;
+    }
+    case "idle":
+    case "docked":
+    case "paused": {
+      if (state?.battery != null) parts.push(`${state.battery}% battery`);
+      if (room) parts.push(`in ${room}`);
+      break;
+    }
+    default: {
+      if (room) parts.push(`in ${room}`);
+      break;
+    }
+  }
+  return parts.length ? parts.join(" · ") : "-";
+}
+
+function activityStationDetail(state, activity) {
+  const atStation = activity?.robot?.at_station;
+  const distance = activityDistanceMm(state);
+  if (atStation === true) return "robot docked";
+  if (atStation === false) {
+    return distance != null
+      ? `robot away · ${(distance / 1000).toFixed(1)} m to station`
+      : "robot away";
+  }
+  return "robot position unknown";
+}
+
+function applyActivityCardState(card, value) {
+  if (!card) return;
+  const token = activityStateToken(value);
+  card.className = `activity-card state-${token}`;
+  card.dataset.state = value == null ? "unknown" : String(value);
+  if (token === "paused") card.classList.add("state-warn");
+}
+
+function setActivityBadge(id, text, value) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = `badge activity-badge state-${activityStateToken(value)}`;
+  el.dataset.state = value == null ? "unknown" : String(value);
+}
+
+function setActivityStatus(text, kind) {
+  const el = $("activity-updated");
+  if (!el) return;
+  el.textContent = text;
+  el.className = "badge activity-updated" + (kind ? ` ${kind}` : "");
+}
+
+function hideActivityTimer(id) {
+  const el = $(id);
+  if (!el) return;
+  el.hidden = true;
+  el.textContent = "";
+}
+
+function updateActivityTimer(id, since) {
+  const text = activityDurationText(since);
+  if (text == null) {
+    hideActivityTimer(id);
+    return;
+  }
+  const el = $(id);
+  if (!el) return;
+  el.hidden = false;
+  el.textContent = text;
+}
+
+/* Called by the single 1 s interval and by renderActivity(); reads the last state frame,
+ * never the network. Offline or unreachable means the last snapshot is stale, so no timer may
+ * keep ticking as if it were live. */
+function renderActivityClocks(state = lastState) {
+  const activity = state?.activity || null;
+  if (state?.connected === false || activity?.available === false) {
+    hideActivityTimer("activity-robot-timer");
+    hideActivityTimer("activity-station-timer");
+    return;
+  }
+  updateActivityTimer("activity-robot-timer", activity?.robot?.since);
+  updateActivityTimer("activity-station-timer", activity?.station?.since);
+}
+
+function activityHistoryText(entry) {
+  const who = entry.who === "station" ? "Station" : "Robot";
+  const rawState = entry.state == null ? "unknown" : String(entry.state);
+  let phrase = ACTIVITY_HISTORY_PHRASES[rawState] || rawState.replace(/_/g, " ");
+  if (rawState === "manual" && entry.detail) {
+    const act = ACTIVITY_MANUAL_TEXT[String(entry.detail)] || String(entry.detail);
+    phrase = `manual drive (${act})`;
+  }
+  return `${who} started ${phrase}`;
+}
+
+function renderActivityHistory(activity) {
+  const list = $("activity-history");
+  if (!list) return;
+  list.textContent = "";
+  const entries = Array.isArray(activity?.history) ? activity.history : [];
+  const rows = entries
+    .filter((entry) => entry && typeof entry === "object")
+    .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0))
+    .slice(0, 8); // newest first, max 8 rows (the gateway keeps 12)
+  if (!rows.length) {
+    const empty = document.createElement("li");
+    empty.className = "activity-history-empty";
+    empty.textContent = "No activity yet";
+    list.appendChild(empty);
+    return;
+  }
+  for (const entry of rows) {
+    const row = document.createElement("li");
+    row.className = "activity-history-row";
+    const time = document.createElement("span");
+    time.className = "activity-history-time";
+    time.textContent = activityClock(entry.ts);
+    const text = document.createElement("span");
+    text.className = "activity-history-text";
+    text.textContent = activityHistoryText(entry);
+    row.append(time, " · ", text);
+    list.appendChild(row);
+  }
+}
+
+function renderActivityRobot(state, activity, card) {
+  const robot = activity?.robot || null;
+  const timer = $("activity-robot-timer");
+  if (!robot) {
+    applyActivityCardState(card, "unknown");
+    setActivityBadge("activity-robot-badge", "-", "unknown");
+    $("activity-robot-main").textContent = "-";
+    $("activity-robot-detail").textContent = "-";
+    timer.hidden = true;
+    timer.textContent = "";
+    return;
+  }
+  const robotState = activityKnownState(ACTIVITY_ROBOT_LABELS, robot.state);
+  $("activity-robot-main").textContent =
+    activityRobotLabel(robotState, state?.battery, robot.at_station);
+  $("activity-robot-detail").textContent = activityRobotDetail(state, robot, robotState);
+  applyActivityCardState(card, robotState);
+  setActivityBadge("activity-robot-badge", robotState, robotState);
+}
+
+function renderActivityStation(state, activity, card) {
+  const station = activity?.station || null;
+  const timer = $("activity-station-timer");
+  if (!station) {
+    applyActivityCardState(card, "unknown");
+    setActivityBadge("activity-station-badge", "-", "unknown");
+    $("activity-station-main").textContent = "-";
+    $("activity-station-detail").textContent = "-";
+    timer.hidden = true;
+    timer.textContent = "";
+    return;
+  }
+  const stationState = activityKnownState(ACTIVITY_STATION_LABELS, station.state);
+  $("activity-station-main").textContent = ACTIVITY_STATION_LABELS[stationState];
+  $("activity-station-detail").textContent = activityStationDetail(state, activity);
+  applyActivityCardState(card, stationState);
+  setActivityBadge("activity-station-badge", stationState, stationState);
+}
+
+/* A disconnected socket or an unreachable robot means the last activity snapshot is stale:
+ * say so on the cards instead of letting an old "Charging" and its timer look live. The
+ * history stays, because those transitions did happen. */
+function renderActivityUnavailableCards(robotCard, stationCard, main, kind, detail) {
+  for (const [card, prefix] of [
+    [robotCard, "activity-robot"],
+    [stationCard, "activity-station"],
+  ]) {
+    applyActivityCardState(card, kind);
+    setActivityBadge(`${prefix}-badge`, kind, kind);
+    const mainEl = $(`${prefix}-main`);
+    const detailEl = $(`${prefix}-detail`);
+    if (mainEl) mainEl.textContent = main;
+    if (detailEl) detailEl.textContent = detail;
+    hideActivityTimer(`${prefix}-timer`);
+  }
+}
+
+function renderActivity(s) {
+  const state = s || {};
+  const activity = state.activity || null;
+  const available = activity && typeof activity.available === "boolean" ? activity.available : null;
+  if (!state.connected) {
+    setActivityStatus("offline", "bad");
+  } else if (!activity) {
+    setActivityStatus("-", "");
+  } else if (available === false) {
+    setActivityStatus("robot unreachable", "warn");
+  } else {
+    setActivityStatus("live", "ok");
+  }
+  const updated = $("activity-updated");
+  if (updated) {
+    updated.title = activity?.updated != null
+      ? `last activity update ${activityClock(activity.updated)}`
+      : "";
+  }
+  const robotCard = $("activity-robot-badge")?.closest(".activity-card") || null;
+  const stationCard = $("activity-station-badge")?.closest(".activity-card") || null;
+  if (!state.connected) {
+    renderActivityUnavailableCards(
+      robotCard, stationCard, "Offline", "offline", "no connection to the gateway",
+    );
+  } else if (available === false) {
+    renderActivityUnavailableCards(
+      robotCard, stationCard, "Unreachable", "unreachable",
+      "the robot is not answering the gateway",
+    );
+  } else {
+    renderActivityRobot(state, activity, robotCard);
+    renderActivityStation(state, activity, stationCard);
+  }
+  renderActivityHistory(activity);
+  renderActivityClocks(state);
+}
+
+// ---------------------------------------------------------------------------------
 // map
 // ---------------------------------------------------------------------------------
 const mapCanvas = $("map-canvas");
@@ -259,6 +632,7 @@ async function loadMap(force = false) {
     $("btn-map-reload").disabled = false;
     updateHoverUi();
     updateMapMeta();
+    renderActivity(lastState); // room name in the activity detail needs the loaded map
     scheduleMapDraw();
   } catch (error) {
     if (!lastState?.connected) return;
@@ -1226,9 +1600,14 @@ updateHoverUi();
 updateTargetUi();
 updateChargeButton();
 
+// One clock for every "for 12s" / "for 3m 05s" timer in the activity panel. It only reads
+// the last state frame; there is no polling request.
+setInterval(renderActivityClocks, 1000);
+
 // if the server already has a session, adopt it
 (async () => {
   const state = await fetch("/api/state").then((r) => r.json()).catch(() => null);
   if (state?.connected) renderState(state);
+  else if (state) renderActivity(state); // render the offline header without a state frame
   connect();
 })();
