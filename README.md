@@ -1,0 +1,345 @@
+# ecovacs-t90-rc
+
+Drive an Ecovacs DEEBOT from a browser: step it around, send it to a point, or clean a named
+room — without the vendor app, using the same cloud API the app uses.
+
+Built and verified against a **DEEBOT T90 PRO OMNI** (`class twunby`, firmware 1.103.0).
+The T90 family speaks a newer dialect than the well-known Ecovacs libraries assume, and this
+repo documents that dialect in [`docs/protocol.md`](docs/protocol.md).
+
+```bash
+./start.sh --login     # first run: installs, logs in, starts serving
+open http://127.0.0.1:8766
+```
+
+---
+
+## What it does
+
+A small self-hosted gateway plus a single-page UI. The gateway holds the one MQTT session the
+robot allows, and the browser talks to it over a WebSocket.
+
+| Feature | What it actually sends |
+|---|---|
+| **Step the robot** | `move` with `act` = `forward` / `backward` / `turnLeft` / `turnRight` / `stop` |
+| **Go to a point** | `clean_V2` with `content.type = mapPoint`, `value = "<x>,<y>"` |
+| **Clean rooms** | `clean_V2` with `content.type = freeClean`, `value = "1,3;1,7"` |
+| **Vacuum only / mop only / both** | `setWorkMode` |
+| **Start a full clean** | `clean_V2` with `content.type = auto` |
+| **Anything else** | a raw RCP box — any command the app can send, you can send |
+
+Measured on a T90 PRO OMNI, and used by the UI:
+
+- one `forward` command drives for ~5 s, covers **974 mm**, then stops by itself;
+- one `backward` command covers **412 mm** in the same time — slower gear;
+- a bare `turnLeft` / `turnRight` runs ~4.2 s and covers **≈200°** — far too coarse to aim with;
+- so a turn is **interrupted**: send the turn, wait `angle ÷ 51.4°/s`, send `stop`. Three
+  measured holds (319/565/1065 ms → 17°/28°/55°) fit a straight line within 1°, and the pad
+  offers 15/30/45/90/180° steps;
+- there is **no angle field**: `speed`, `time`, `angle`, `degree`, `count` are all accepted and
+  silently ignored (the firmware takes unknown fields), so the interrupt is the only lever;
+- turns **require an `a` field**; without it the firmware answers `20011 format error`, and
+  the value is not an angle (`a=90` and `a=178` both gave ~205°).
+
+Because a command is a discrete pulse rather than a continuous drive, the pad is
+**tap-per-pulse**, with an optional repeat count spaced 5.5 s apart — long enough for the
+previous pulse to finish.
+
+### Things it refuses to do on your behalf
+
+These exist because a robot that keeps moving after the UI has gone away is the failure mode
+that matters:
+
+- **one driver at a time** — a second browser tab is read-only until it takes control; two
+  tabs sending `forward` and `stop` fight each other;
+- **closing the tab cancels a running pulse sequence** and sends `stop`;
+- **`stop` is never throttled**;
+- **watchdog** stops anything that is continuously moving if input goes quiet;
+- **crashed process ≠ moving robot** — shutdown sends `stop` first.
+
+---
+
+## What you need
+
+- macOS or Linux, Python **3.12+**
+- an Ecovacs account with the robot already on your Wi-Fi and mapped (the robot must know its
+  map for positions and rooms to be reported)
+- network access to Ecovacs' cloud (`portal-eu.ecouser.net`, `gl-<country>-api.ecovacs.com`,
+  `mq-eu.ecouser.net`)
+
+No Raspberry Pi, no soldering, no firmware. The robot is only reachable through Ecovacs'
+cloud broker, so the robot and this machine can be anywhere.
+
+---
+
+## Setup
+
+### 1. Credentials
+
+```bash
+cp .env.example .env
+chmod 600 .env
+$EDITOR .env          # ECOVACS_EMAIL, ECOVACS_PASSWORD, ECOVACS_COUNTRY
+```
+
+`ECOVACS_COUNTRY` is the **alpha-2 country your account was registered in** (e.g. `DE`), not
+where you live now. A mismatch is the most common login failure.
+
+The file is gitignored, read by a ~15-line loader with no third-party dependency, no `$`
+expansion and no inline-comment stripping — so a password containing `$` or `#` survives
+intact. Real environment variables still take precedence over the file.
+
+### 2. Log in once
+
+```bash
+./start.sh --login
+```
+
+Ecovacs answers the first login from an unfamiliar device with
+`1013 "Please update to the latest version to continue."` That is a **risk check**, not a
+version problem and not a bad password. This step runs the app's `login2` flow, takes the
+verification code Ecovacs e-mails you, and caches the resulting token in
+`.ecovacs-account.json` (chmod 600, gitignored). You should not need to do it again until the
+token expires.
+
+Skip this and you get a clear error telling you to run it — you will not get a stack trace.
+
+---
+
+## Start it
+
+```bash
+./start.sh
+```
+
+```
+▸ dependencies up to date
+▸ serving on http://127.0.0.1:8766   (Ctrl-C to stop)
+```
+
+Then open <http://127.0.0.1:8766> — the gateway connects on startup, so battery, position and
+rooms are already live. If the cached login has lapsed it starts disconnected and the
+**Connect** button reports why.
+
+The script is idempotent: it creates `.venv` once, reinstalls dependencies only when
+`requirements.txt` changes, never overwrites `.env`, and refuses to start a second gateway on
+a busy port.
+
+| Command | Effect |
+|---|---|
+| `./start.sh` | set up if needed, then serve against the real robot |
+| `./start.sh --simulate` | serve with a fake robot — no account, nothing moves |
+| `./start.sh --login` | run the one-time login first, then serve |
+| `./start.sh --port 9000` | listen elsewhere |
+| `./start.sh --setup-only` | install dependencies and exit |
+
+The script sets `ECOVACS_AUTOCONNECT=1`, so the robot session opens at boot rather than
+waiting for a click.
+
+Tuning, if your robot turns at a different speed: `ECOVACS_TURN_RATE_DEG_S` (default 51.4) is
+the degrees-per-second used to convert an angle into a hold time. Measure two or three holds
+with `probe.py turn left --ms 500 --yes` / `--ms 1000 --yes` and fit
+`degrees ÷ (rotation ÷ hold_seconds)`.
+
+Prefer to drive it by hand? The script only wraps:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m uvicorn server.main:app --port 8766
+```
+
+---
+
+## Using it
+
+### The pad
+
+| Control | Sends | Keyboard |
+|---|---|---|
+| ▲ | `move forward` (≈0.97 m) | `W` |
+| ▼ | `move backward` (≈0.41 m) | `S` |
+| ◀ ▶ | turn by the selected angle (15/30/45/90/180°) = `turnLeft`/`turnRight` then a timed `stop` | `A` / `D` |
+| ■ | `move stop` | `space` |
+| STOP EVERYTHING | `move stop`, then `clean_V2 stop_and_return` if it was cleaning | — |
+
+Forward and backward are **one command per tap**. "pulses per tap" repeats it 1–10 times with
+a 5.5 s gap so each pulse can finish — that is how you cross a room without mashing the arrow. The **last step**
+readout in the State panel shows the `Δx/Δy` measured from the robot's own poses, so you can
+calibrate what a pulse is worth in your flat.
+
+### Spot cleaning
+
+- **Mode** — `vacuum` / `mop` / `vacuumAndMop` via `setWorkMode`. Set it *before* the point
+  clean: the robot applies the current mode, it does not take a mode per command.
+- **Go to point** — robot coordinates in **millimetres** (the frame `getPos` reports). Press
+  **Current** to seed the fields with where the robot is now. `⟨x,y⟩` is sent as `mapPoint`.
+- **Rooms** — comma-separated room ids; the State panel lists the ids the map reports
+  (e.g. Bathroom 2, Kitchen 4, Hall 6, Salon 11). The value sent is
+  `"<count>,<room>[;<count>,<room>]"`.
+- **Start auto clean** — a normal full clean.
+
+### Raw RCP
+
+The escape hatch the whole project is built on: pick a command name and a JSON body and it
+goes out on the wire. Useful for reading state without a UI (`getPos`, `getChargeState`,
+`getCachedMapInfo`) and for trying commands this UI does not wrap yet.
+
+### State panel
+
+Battery, robot state, work mode, position (`x`, `y`, heading `a`), last step, rooms, and a
+live command log with the reply code and round-trip time. A command that fails shows its code
+and message instead of silently doing nothing.
+
+---
+
+## Measuring your robot
+
+The probe is the instrument behind the numbers above. It shares the credentials and the MQTT
+code with the gateway, so anything it measures applies directly to the UI.
+
+```bash
+.venv/bin/python tools/probe.py devices                # class, model, profile support
+.venv/bin/python tools/probe.py dump                   # live battery/pose/map/rooms
+.venv/bin/python tools/probe.py step forward --dry-run  # read the pose, send nothing
+.venv/bin/python tools/probe.py step forward --yes     # one pulse, sampled pose → distance
+.venv/bin/python tools/probe.py step turnLeft --yes    # degrees per turn command
+.venv/bin/python tools/probe.py raw getPos '["deebotPos"]'
+.venv/bin/python tools/probe.py move forward --yes
+.venv/bin/python tools/probe.py stop --yes             # panic
+.venv/bin/python tools/probe.py goto -2900 -5500 --yes
+.venv/bin/python tools/probe.py rooms 3 7 --yes
+```
+
+`step` sends exactly one command, polls `getPos` for ten seconds, and prints the raw delta,
+the implied metres under both mm and cm assumptions, when the motion settled, and whether the
+pose was *still changing* at the end — which is what distinguishes a self-terminating pulse
+from a continuous drive. Anything that moves the robot requires `--yes`; `--dry-run` does only
+the read-only part.
+
+Write results into [`docs/findings.md`](docs/findings.md). That file is the part other T90
+owners will actually use.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `1013 Please update to the latest version` | risk check on a new device. Run `./start.sh --login` (or `tools/login.py`). |
+| `login rejected by Ecovacs` | wrong e-mail/password, or `ECOVACS_COUNTRY` ≠ the account's registration country. |
+| `connection refused` at `127.0.0.1:8766` | nothing is running. Start it with `./start.sh` and leave the terminal open. |
+| `something is already listening on …` | a gateway is already up (that is the one serving). Stop it or pass `--port`. |
+| Robot does not move, reply code `0` | it may be docked, or that command has no effect from its current state. |
+| Reply code `20003 rcp not support` | this firmware does not implement that command at all. |
+| Reply code `20004 get act fail` | missing fields for the requested `act` — the app usually sends more. |
+| Reply code `20011 format error` on a move | wrong payload shape — turns require the `a` field (the UI adds it). |
+| Reply code `20004 unkown act type` | `SpinLeft`/`SpinRight` are the older generation's names; this firmware wants `turnLeft`/`turnRight`. |
+| Positions are `null` | the robot is not on a map yet, or has not published since the gateway connected. `probe.py dump` shows raw events. |
+| Room list empty | the map has no named rooms. Use numeric ids from the app instead. |
+
+---
+
+## How it works
+
+```text
+┌────────────┐   WebSocket    ┌──────────────────────────┐   MQTT/TLS 443   ┌──────────┐
+│  browser   │◄──────────────►│  gateway (single writer) │◄────────────────►│ Ecovacs  │
+│ pad, spots │  state pushed  │  · owns the MQTT session │  iot/p2p/…       │ cloud    │
+│ raw RCP    │  on change     │  · pulse queue           │                  └────┬─────┘
+└────────────┘                │  · stop / watchdog rules │                       │
+                              └──────────────────────────┘                  ┌────▼─────┐
+                                                                            │  robot   │
+                                                                            └──────────┘
+```
+
+The protocol, in one paragraph: log in over REST (`gl-<country>-api.ecovacs.com`, md5 + RSA
+signed) to get a token, open MQTT over TLS to `mq-<continent>.ecouser.net:443` with
+`{user_id}@ecouser/{client_id}` as the client id, subscribe to `iot/atr/…` and `iot/p2p/…`,
+and publish JSON envelopes `{"header": {"pri","ts","tzm","ver"}, "body": {"data": …}}`.
+Replies carry a firmware version and a `code`: `0` ok, `20003` not supported, `20004` bad act,
+`20011` unknown type. Full command reference: [`docs/protocol.md`](docs/protocol.md).
+
+**The HTTP/WebSocket API is deliberately a seam.** `GET /api/state`, `POST /api/connect`,
+`/api/stop`, `/api/drive/{act}`, `/api/goto`, `/api/rooms`, `/api/mode`, `/api/clean`,
+`/api/raw`, plus `WS /ws`. Swapping the Python gateway for a Java or TypeScript one later
+should not require touching the UI.
+
+---
+
+## Why not modify the vendor app?
+
+|  | patch the APK | this gateway |
+|---|---|---|
+| gets you the feature | yes | yes |
+| repackage, re-sign, strip pinning | required | no |
+| survives app updates / Play Integrity | no | n/a |
+| publishable on GitHub | no (redistributing their code) | yes |
+| effort | high, brittle | low, reusable by Home Assistant or a script |
+
+[REA](https://github.com/morluto/rea) is still the right tool — for *research*, to read the
+joystick's command builder out of the APK — not for shipping a modded app.
+
+---
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 23 unit tests
+./start.sh --simulate --port 8790 &                              # then:
+.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 17 end-to-end checks
+```
+
+Unit tests cover the credential-file guarantees and the `login2`/risk-verify state machine.
+The end-to-end suite runs against the simulator and covers connecting, the drive lease, a
+pulse round trip, stop halting motion, a driver disconnect cancelling a sequence, read-only
+rejection, lease takeover and panic stop.
+
+---
+
+## Roadmap
+
+- **next** — find out whether a rotation smaller than ~200° is reachable (a speed or duration
+  field the app may send); a ~200° step is coarse for manual positioning.
+- **next** — a map view: render `getMapInfo_V2`/`getMapSet_V2`, click a point, send `mapPoint`.
+- room presets ("mop under the table": room + mode + count).
+- battery guard for long pulse sequences.
+- webhook / Telegram / Home Assistant hooks.
+- upstream a `Move` command and `CleanMode.MAP_POINT` to
+  [client.py](https://github.com/DeebotUniverse/client.py) — both are currently only reachable
+  through the generic custom-command path.
+
+---
+
+## Safety and legal
+
+- The robot **drives**. Clear the floor, keep pets and cables out of the way, and keep
+  `probe.py stop --yes` or the panic button within reach the first time you use a new command.
+- Reverse engineering for interoperability is expressly permitted in the EU/Germany
+  (§ 69d/69e UrhG). Circumventing effective technical protection measures is a separate,
+  restricted question (§ 95a UrhG): pin-stripping and traffic capture **on your own device for
+  your own interoperability research**, yes; redistributing their app, keys or certificates,
+  no. Not legal advice.
+- `.env` and `.ecovacs-account.json` hold account credentials and an access token. Both are
+  gitignored and chmod 600. Check `git check-ignore -v .env .ecovacs-account.json` before your
+  first push.
+- Ecovacs' cloud endpoints can change or rate-limit without notice; their ToS may forbid things
+  local law permits.
+
+---
+
+## Repo layout
+
+```text
+start.sh              prepare + start (idempotent; --simulate, --login, --port)
+server/hub.py         the brain: single MQTT writer, pulse queue, watchdog, throttling
+server/main.py        FastAPI HTTP + WebSocket seam (the stable contract for a rewrite)
+server/auth.py        the 1013 workaround: v2 login2 + emailed risk verification
+server/env.py         tiny `.env` reader for local credentials (no dependencies)
+server/replies.py     unwraps the two reply envelopes Ecovacs uses
+web/                  dependency-free UI: pad, spot cleaning, raw RCP console
+tools/login.py        one-time interactive login
+tools/probe.py        protocol probe: devices, dump, step, move, goto, rooms, raw, stop
+tests/                unit tests + end-to-end suite
+docs/protocol.md      protocol reference: transport, topics, commands, error codes
+docs/findings.md      measurements on real hardware — fill this in
+```

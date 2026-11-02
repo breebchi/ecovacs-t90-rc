@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DEEBOT T90 — manual control</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header>
+  <h1>DEEBOT control</h1>
+  <span class="sub" id="device-name">not connected</span>
+  <span class="badge" id="conn-badge">offline</span>
+  <span class="badge" id="mode-badge" hidden></span>
+  <span class="grow"></span>
+  <button id="btn-connect">Connect</button>
+  <button id="btn-disconnect" disabled>Disconnect</button>
+</header>
+
+<div class="banner info" id="banner"></div>
+
+<div class="grid">
+
+  <!-- ---------------- drive ---------------- -->
+  <section class="panel">
+    <h2>Manual control</h2>
+    <div class="pad">
+      <button class="fwd"   data-act="forward"   title="forward (W) — about 1.0 m">▲<small>1.0 m</small></button>
+      <button class="left"  data-act="turnLeft"  title="turn left (A) — angle not yet measured">◀<small id="turn-left-label">45°</small></button>
+      <button class="stop"  data-act="stop"      title="stop (space)">■<small>stop</small></button>
+      <button class="right" data-act="turnRight" title="turn right (D) — angle not yet measured">▶<small id="turn-right-label">45°</small></button>
+      <button class="back"  data-act="backward"  title="backward (S) — about 0.4 m">▼<small>0.4 m</small></button>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <label>pulses per tap</label>
+      <input id="pulses" type="number" value="1" min="1" max="10" style="width:56px">
+      <label>turn</label>
+      <select id="turn-step" style="width:96px">
+        <option value="15">15°</option>
+        <option value="30">30°</option>
+        <option value="45" selected>45°</option>
+        <option value="90">90°</option>
+        <option value="180">180°</option>
+      </select>
+    </div>
+    <button class="danger panic" id="btn-panic">STOP EVERYTHING</button>
+    <p class="hint">
+      Forward/backward are one <code>move</code> command: <strong>≈0.97 m</strong> and
+      <strong>≈0.41 m</strong>. Turns are <em>different</em> — a bare turn runs ~200°, so the
+      gateway interrupts it: send <code>turnLeft</code>, wait <code>angle ÷ 50°/s</code>, send
+      <code>stop</code>. Measured: a 565 ms hold produced 28°. Accuracy is roughly ±5°.
+    </p>
+    <p class="hint">
+      <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> step · <kbd>space</kbd> stop ·
+      watchdog stops everything if this tab goes quiet for
+      <span id="wd-ms">1500</span> ms
+    </p>
+  </section>
+
+  <!-- ---------------- spot ---------------- -->
+  <section class="panel">
+    <h2>Spot cleaning</h2>
+
+    <div class="row">
+      <label class="grow">Mode
+        <select id="mode-select" class="grow">
+          <option value="vacuum">vacuum only</option>
+          <option value="mop">mop only</option>
+          <option value="vacuumAndMop">vacuum + mop</option>
+        </select>
+      </label>
+      <button id="btn-mode">Apply</button>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <label>Go to point</label>
+    </div>
+    <div class="row">
+      <input id="goto-x" type="number" placeholder="x" style="width:110px" step="50">
+      <input id="goto-y" type="number" placeholder="y" style="width:110px" step="50">
+      <button id="btn-goto">Send</button>
+      <button id="btn-here" title="use the robot's current position">Current</button>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <label>Rooms</label>
+    </div>
+    <div class="row">
+      <input id="rooms-input" class="grow" placeholder="e.g. 3, 7">
+      <label>×</label>
+      <input id="rooms-count" type="number" value="1" min="1" max="5" style="width:64px">
+      <button id="btn-rooms">Clean</button>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <button id="btn-clean">Start auto clean</button>
+    </div>
+
+    <p class="hint">
+      Point and room commands ride on <code>clean_V2</code>. Set the mode first — the robot
+      applies the current work mode to a point clean, it does not take a per-command mode.
+    </p>
+
+    <h2 style="margin-top:18px">Raw RCP</h2>
+    <div class="row">
+      <input id="raw-rcp" placeholder="move" style="width:130px">
+      <input id="raw-body" class="grow" placeholder='{"act":"forward","a":0}'>
+      <button id="btn-raw">Send</button>
+    </div>
+    <p class="hint">This is the escape hatch the whole project is based on. Anything the app
+      can do is an RCP on this wire.</p>
+  </section>
+
+  <!-- ---------------- status ---------------- -->
+  <section class="panel">
+    <h2>State</h2>
+    <dl class="stats">
+      <dt>battery</dt><dd id="st-battery">—</dd>
+      <dt>state</dt><dd id="st-state">—</dd>
+      <dt>work mode</dt><dd id="st-mode">—</dd>
+      <dt>position</dt><dd id="st-pos">—</dd>
+      <dt>driving</dt><dd id="st-driving">—</dd>
+      <dt>last step</dt><dd id="st-step">—</dd>
+      <dt>rooms</dt><dd id="st-rooms">—</dd>
+    </dl>
+
+    <h2 style="margin-top:18px">Command log</h2>
+    <div class="log">
+      <table>
+        <thead>
+          <tr><th>time</th><th>rcp</th><th>body</th><th>code</th><th>rtt</th></tr>
+        </thead>
+        <tbody id="log-body">
+          <tr><td colspan="5" style="color:#7d8f9e">no commands yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="hint" id="latency-hint"></p>
+  </section>
+
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

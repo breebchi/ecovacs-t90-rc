@@ -1,0 +1,267 @@
+# Ecovacs "ngiot" protocol — notes for the DEEBOT T90 family
+
+Everything here was read out of [DeebotUniverse/client.py](https://github.com/DeebotUniverse/client.py)
+(`dev` branch, `deebot-client` 18.7.0) and its issue tracker, plus a documented Home Assistant
+custom-command recipe. Where a fact comes from a user's captured traffic on real hardware, the
+exact model is stated — the T90 family is *not* uniformly covered yet.
+
+Legend: ✅ verified on hardware · 📖 present in library source · ❓ unverified/guess
+
+---
+
+## 1. Device identity
+
+The cloud returns a device record per robot. The two fields that matter are `class` (the
+hardware/behaviour profile id) and `model` (the internal project code).
+
+| Marketing name | `class` | `model` | Notes |
+|---|---|---|---|
+| DEEBOT T90 OMNI | `7fpaed` | `SHAKESPEARE_LITE_EU_WH` | 📖 requested, no profile upstream |
+| DEEBOT T90 PRO OMNI | `twunby` | `SHAKESPEARE_AM_BLK` | ✅ tested, fw 1.103.0 (see below) |
+| DEEBOT T90 MAX PRO OMNI | `qqp88t` / `u7ytef` / `wtucka` | `PASCAL_INT_HIGH_B_EUH` / `PASCAL_INT_HIGH_W` / `PASCAL_INT_HIGH_B` | ❓ aliased to `twunby` by the community |
+| DEEBOT T90 MAX OMNI | `mh5ssi` | `PASCAL_INT_LOW_B` | ❓ |
+| DEEBOT T90 Ultra (CN, water-connected) | `gd6d85` | `SHAKESPEARE_PRO_WH_AUTO` | ✅ owner reports 40 entities working |
+| DEEBOT T90 PRO (CN, plumbed) | `guaexd` | — | ✅ |
+
+The `UILogicId` reveals two separate product families inside the "T90" name: the **MAX**
+variants report `pascal_ww_h_pascalh5`, while the **PRO OMNI / OMNI / Ultra** variants report
+`shakespeare_ww_h_shakespeareh5` (their `model` strings start with `SHAKESPEARE_`). Do not
+assume a capability profile moves between the two families. All of them are `company: eco-ng`
+and — importantly — carry a `service` block:
+
+```json
+"service": {
+  "jmq": "jmq-ngiot-eu.dc.ww.ecouser.net",
+  "mqs": "api-ngiot.dc-eu.ww.ecouser.net"
+}
+```
+
+So this generation is **Ecovacs' own "ngiot" stack**, not AWS IoT and not Aliyun. The
+`sucks`-era AWS SigV4 machinery does not apply.
+
+> The practical consequence: if your robot reports a class this release of `deebot-client`
+> doesn't know, the library refuses it before you can send anything. `probe.py --force-class
+> twunby` exists to get around that *for measurement only*.
+
+---
+
+## 2. Transport
+
+### 2.1 REST (login + device list)
+
+📖 From `deebot_client/authentication.py`:
+
+- portal: `https://portal{continent}.ecouser.net` — `continent` is `-eu`, `-na`, …
+- login: `https://gl-{country}-api.ecovacs.{tld}` where `tld = "com"` except China
+- device list: `POST` with `{"userid": …, "todo": "GetDeviceList"}` to
+  `…/api/users/user.do`
+
+The password is sent **md5-hashed** (`Authenticator(config, account_id, md5(password))`), and
+requests are signed: `authSign = md5(<sign-on text>)` with an RSA public key loaded from the
+response metadata. A Java/TS reimplementation needs that signing chain — it is the only
+non-trivial crypto in the whole flow.
+
+Credentials come back as `{user_id, token, expires_at}`; `token` is what MQTT uses as password.
+
+### 2.2 MQTT
+
+📖 From `deebot_client/mqtt_client.py`:
+
+| | |
+|---|---|
+| broker | `mq{continent}.ecouser.net` (e.g. `mq-eu.ecouser.net`) |
+| port | `443`, TLS |
+| client id | `{user_id}@ecouser/{client_device_id}` |
+| username | `{user_id}` |
+| password | `{token}` |
+| TLS verify | **disabled** in the library (`check_hostname=False`, `CERT_NONE`) |
+
+`client_device_id` is an arbitrary per-installation id. **Do not reuse the phone app's id** —
+the broker kicks duplicate client ids, so your tool and the app would fight.
+
+The library's broker host is derived from the country, not from `service.jmq`; both point at
+the same fleet.
+
+### 2.3 Topics
+
+```text
+downlink (robot -> you)
+  iot/atr/<event>/<did>/<class>/<resource>/j
+  iot/p2p/<cmd>/<did>/<class>/<resource>/p/<requestId>/j        # response to your request
+
+uplink (you -> robot)
+  iot/p2p/<cmd>/<did>/<class>/<resource>/q/<requestId>/j
+```
+
+`q` = request, `p` = response. `requestId` is a short random string the library generates and
+correlates with a `TTLCache` (60 s). Envelope:
+
+```json
+{
+  "header": { "pri": "1", "ts": 1762000000.0, "tzm": 480, "ver": "0.0.50" },
+  "body":   { "data": { "act": "forward", "a": 0 } }
+}
+```
+
+Replies come back as `{"body": {"code": 0, "msg": "ok"}}`; non-zero codes seen in the wild:
+
+| code | msg | meaning |
+|---|---|---|
+| 0 | ok | accepted |
+| 20003 | `rcp not support` | firmware does not implement this RCP at all |
+| 20004 | `get act fail` | malformed/missing fields for the requested act |
+| 20011 | `unknown type` | `content.type` not understood |
+
+---
+
+## 3. Command reference
+
+`header` omitted below; these are the `body.data` payloads. All go through the generic
+"custom command" path (`CustomCommand(name, args)` in the library,
+`vacuum.send_command` in Home Assistant).
+
+### 3.1 Manual / joystick control — the RC primitive
+
+| RCP | payload | status |
+|---|---|---|
+| `move` | `{"act": "forward"}` | ✅ **T90 PRO OMNI**, fw 1.103.0 |
+| | `{"act": "turnLeft", "a": 178}` | ✅ turns **require** `a`; without it → `20011 format error` |
+| | valid `act`: `forward` `backward` `turnLeft` `turnRight` `stop` | ✅ |
+| | `SpinLeft` / `SpinRight` / `trunAround` | ❌ `20004 unkown act type` (older generation's names) |
+| | `a` — required for turns, ignored as an angle (`a=90` and `a=178` both gave ~205°) | ✅ measured |
+
+Documented by a T80 owner who unpinned the Android app and captured its traffic
+([client.py #1357](https://github.com/DeebotUniverse/client.py/issues/1357),
+[home-assistant.io #42590](https://github.com/home-assistant/home-assistant.io/pull/42590)).
+
+**Measured on a T90 PRO OMNI (fw 1.103.0).** `{"act":"stop"}` answers `code 0` in 63–93 ms
+round trip through the EU broker, and every move is a **discrete pulse of about five seconds**
+that ends by itself — no `stop` needed:
+
+| act | displacement | speed | note |
+|---|---|---|---|
+| `forward` | **974 mm** | ~0.20 m/s | measured with `probe.py step` |
+| `backward` | **412 mm** | ~0.09 m/s | same duration, slower gear |
+| `turnLeft` | **≈205°** left | ~48°/s | needs `a`; ~4.2 s |
+| `turnRight` | **≈195°** right | ~48°/s | needs `a`; ~4.2 s |
+| `turnLeft` then `stop` after 565 ms | **28°** | ~50°/s | ✅ **this is how to aim** |
+
+⚠️ **Turns silently require a field.** `{"act":"turnLeft"}` answers `20011 "format error"`;
+add `a` and the identical act is accepted. `a` does **not** set the angle — `a=90` and
+`a=178` both produced ~205°. Forward/backward do not need it.
+
+**Controlling the angle.** There is no angle parameter. `a` is required but ignored as an
+angle, and `speed`, `time`, `angle`, `degree`, `count` were all accepted (`code 0`) and all
+ignored — the firmware accepts unknown fields silently, so a `code 0` proves nothing about a
+field being understood. The only working method is to **interrupt**: publish the turn, wait
+`degrees ÷ 51.4°/s`, publish `move stop`. Three holds (319/565/1065 ms → 17°/28°/55°) fit
+`angle ≈ 51.4 × hold` within 1°, with an intercept of ≈0°. Accuracy is roughly ±5°, limited by
+publish latency; treat it as nudge-and-check, not dead reckoning.
+
+⚠️ **`SpinLeft`/`SpinRight` are a trap.** They are the older generation's names (they appear in
+`ecovacs-deebot.js`'s `MOVE_ACTION`) and this firmware rejects them with
+`20004 "unkown act type"`. Two different codes, two different problems: `20011` = wrong
+payload shape, `20004` = act not implemented here. Replies arrive in the wrapped `ret`/`resp` envelope and carry
+`fwVer: 1.103.0`, `ver: 0.0.1`, `wkVer: 0.1.54`.
+
+### 3.2 Cleaning
+
+The T90 generation rejects the **V1** `clean` command and uses `clean_V2`.
+
+| Goal | RCP | payload | status |
+|---|---|---|---|
+| start auto | `clean_V2` | `{"act":"start","content":{"type":"auto"}}` | ✅ T90 PRO |
+| pause | `clean_V2` | `{"act":"pause","content":{"type":""}}` | ✅ T90 PRO |
+| resume | `clean_V2` | `{"act":"resume","content":{}}` | ✅ T90 PRO |
+| stop *and dock* | `clean_V2` | `{"act":"stop_and_return"}` | ✅ T90 PRO |
+| stop (in place) | `clean_V2` | `{"act":"stop","content":{"type":""}}` | ❌ **ignored** on T90 PRO |
+| **clean these rooms** | `clean_V2` | `{"act":"start","content":{"type":"freeClean","value":"1,3;1,7"}}` | ✅ T90 PRO |
+| **clean this point** | `clean_V2` | `{"act":"start","content":{"type":"mapPoint","value":"-2900,-5500"}}` | ✅ T80, ❓ T90 |
+| clean a room id (old way) | `clean_V2` | `{"act":"start","content":{"type":"spotArea","value":"4"}}` | ❌ accepted but no motion on T90 PRO |
+| custom rectangle | `clean_V2` | `{"act":"start","content":{"type":"customArea","value":…}}` | ❓ format unknown |
+| V1 start | `clean` | `{"act":"start","type":"auto"}` | ❌ `20003 rcp not support` |
+
+`freeClean` value grammar (verified by testing all variants on a T90 PRO):
+
+```text
+"<count>,<roomId>"                       -> one room
+"<count>,<roomId>;<count>,<roomId>"      -> ordered list, both cleaned
+"<count>,<roomId>,<count>,<roomId>"      -> only the last room is cleaned  (app's old format)
+"1,2;1"                                  -> rejected
+```
+
+So: `1,3;1,7` means "room 3 once, then room 7 once".
+
+### 3.3 Modes and settings (what decides vacuum vs mop)
+
+| Goal | RCP | payload |
+|---|---|---|
+| work mode | `setWorkMode` | `{"workMode": <enum>}` — enum values include `vacuum`, `mop`, `vacuumAndMop`, `mopAfterVacuum` |
+| fan speed | `setFanSpeed` | `{"speed": <level>}` |
+| water | `setWaterInfo` | `{"amount": <0..50>}` |
+| auto-empty | `setAutoEmpty` | `{"frequency":"smart","enable":1,"intensity":1}` — **all three fields required**, else `20004` |
+
+### 3.4 State and map
+
+| Goal | RCP | payload | note |
+|---|---|---|---|
+| position | `getPos` | `["deebotPos","chargePos"]` | returns `x`, `y`, `a` (heading) — same frame as `mapPoint` |
+| battery | `getBattery` | — | |
+| map list | `getCachedMapInfo` | — | gives `mid` (map id) + room table |
+| room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2** |
+| map info | `getMapInfo_V2` | `{"mid":"<mid>"}` | **V2**, pixel dimensions |
+| clean trace | `getMapTrace` | — | |
+| old map endpoints | `getMajorMap`, `getMapSubSet`, `getMapImage` | | ❌ `20003` on T90 |
+
+The V1 map endpoints return `rcp not support` on this generation — anything that renders a map
+must go through the `_V2` family.
+
+---
+
+## 4. Open questions (the actual research agenda)
+
+These are what `tools/probe.py` is for. Ordered by how much they block the project.
+
+1. **Does `move` work on T90?** Confirmed on T80 OMNI only. If the firmware answers `20003`,
+   the cloud-RC idea dies and we go looking for a LAN channel. *Test:* `probe.py move forward --yes`.
+2. **What are `move`'s semantics?** Pulse (fixed distance/time then stop) vs. continuous
+   (runs until `stop`/obstacle)? Is there a speed or duration field the app also sends?
+   *Test:* `probe.py run --steps forward:0,stop:5000` and measure the distance travelled;
+   then try with and without a `stop`.
+3. **What is `a` in `move`?** Current heading (`getPos.a`), a sequence number, or a speed?
+   *Test:* compare with `getPos` before/after; try `a=0` vs `a=<current>`.
+4. **Rate limit.** Minimum interval between `move` commands before the robot drops them.
+   *Test:* burst 20 commands at 50/100/200 ms and see which replies error.
+5. **Coordinate frame.** Units of `mapPoint` (mm? cm?) and origin; and how the app maps a
+   tap on the rendered map image to that value. *Test:* read `getPos` → send `mapPoint` with
+   a small offset → read `getPos` again; and diff `getMapInfo_V2` pixel dims against the
+   `mapPoint` range.
+6. **Mop-only at a point.** Does `mapPoint` honour `setWorkMode`, or does it always run the
+   current global clean preference? *Test:* set `mop`, send `mapPoint`, observe.
+7. **Local network channel.** Does the robot listen on anything on the LAN? A camera model
+   might expose RTSP; if so, is there any control listener? *Test:* `nmap -p- <robot-ip>`.
+   This is the only route to *low-latency* RC, so it is worth 20 minutes even if it fails.
+8. **Is `move` gated?** Some models want the app's "remote control" screen open first. Watch
+   for an RCP like `setRemoteControl` / `enterManualMode` in the APK.
+
+---
+
+## 5. Where to go next with REA
+
+[REA](https://github.com/morluto/rea) is an MCP toolkit for exactly this kind of work; it is
+not Ecovacs-specific. Applied here, in order of value:
+
+1. **APK static analysis** (`Android APKs` target: manifest, classes, decompiled methods,
+   needs headless JADX + JDK). Pull `Ecovacs Home` (`com.eco.global.app`) and decompile. Hunt
+   for: `"move"`, `"clean_V2"`, `"mapPoint"`, `"customArea"`, and the manual-control fragment.
+   You want the **command builder** for the joystick — it shows the full payload, including
+   any fields the community hasn't discovered.
+2. **Network capture analysis** (`HAR`/`SAZ`/pcap targets). The app pins certificates, so the
+   proven route is to strip pinning first: `mitmproxy` + `android-unpinner`
+   (that is how the T80 owner got `move`). Then feed the HAR to REA and let it enumerate the
+   endpoints and payloads.
+3. **Firmware** (`binwalk`/`unblob` target). Only if you go for on-robot control. Public dumps
+   exist for some models; the T90 family is recent, so expect to acquire the OTA yourself.
+
+What REA is *not* needed for: the bulk of the cloud protocol is already documented in
+`deebot-client` source. Use REA for the gaps in §4, not for re-deriving what is already known.

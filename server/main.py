@@ -1,0 +1,307 @@
+"""HTTP + WebSocket API in front of the single robot hub.
+
+The point of this layer is to be a *stable seam*. Today `hub.py` shells out to
+`deebot-client`; tomorrow it can be a Java or TypeScript implementation of the same
+protocol and the browser never notices. Keep the surface small and documented.
+
+    GET  /api/state           current cached state + command log
+    POST /api/connect         log in and open the MQTT session
+    POST /api/disconnect      close it
+    POST /api/stop            panic stop (always allowed, never throttled)
+    POST /api/drive/{act}     forward|backward|turnLeft|turnRight|stop
+    POST /api/goto            {"x": -2900, "y": -5500}
+    POST /api/rooms           {"rooms": [3, 7], "count": 1}
+    POST /api/mode            {"mode": "vacuum" | "mop" | "vacuumAndMop"}
+    POST /api/clean           start an automatic clean
+    POST /api/raw             {"rcp": "getPos", "body": ["deebotPos"]}
+    WS   /ws                  bidirectional: commands in, state out
+
+Only one WebSocket connection holds the *drive lease* at a time; the rest are observers.
+Two tabs both sending `forward` and `stop` is how robots hit walls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .env import load_env_file
+from .hub import DRIVE_ACTS, RobotHub, Settings
+
+# Load `.env` before Settings is constructed (holder, below, reads it at import time).
+# Values from the real environment take precedence over the file.
+ENV_FILE = load_env_file()
+
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(levelname)-7s %(name)s: %(message)s")
+_LOGGER = logging.getLogger("api")
+if ENV_FILE is not None:
+    _LOGGER.debug("loaded credentials from %s", ENV_FILE)
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class HubHolder:
+    """Lazily created hub, so the server boots without credentials (UI dev, simulation)."""
+
+    def __init__(self) -> None:
+        self.hub: RobotHub | None = None
+        self.settings = Settings()
+        self.driver: str | None = None
+        self._lock = asyncio.Lock()
+
+    async def get(self) -> RobotHub:
+        async with self._lock:
+            if self.hub is None:
+                hub = RobotHub(self.settings)
+                await hub.start()
+                self.hub = hub
+            return self.hub
+
+    async def shutdown(self) -> None:
+        if self.hub is not None:
+            await self.hub.close()
+            self.hub = None
+
+
+holder = HubHolder()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if os.environ.get("ECOVACS_AUTOCONNECT", "").lower() in {"1", "true", "yes"}:
+        try:
+            await holder.get()
+        except Exception as exc:  # noqa: BLE001 - do not refuse to boot
+            _LOGGER.error("autoconnect failed: %s", exc)
+    yield
+    await holder.shutdown()
+
+
+app = FastAPI(title="ecovacs-t90-rc", version="0.1.0", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------------------
+# models
+# --------------------------------------------------------------------------------------
+class GotoRequest(BaseModel):
+    x: int
+    y: int
+
+
+class RoomsRequest(BaseModel):
+    rooms: list[int] = Field(min_length=1)
+    count: int = Field(default=1, ge=1, le=5)
+
+
+class ModeRequest(BaseModel):
+    mode: str
+
+
+class TurnRequest(BaseModel):
+    direction: str
+    degrees: float = 45.0
+
+
+class RawRequest(BaseModel):
+    rcp: str
+    body: Any = None
+
+
+# --------------------------------------------------------------------------------------
+# routes
+# --------------------------------------------------------------------------------------
+@app.get("/api/state")
+async def api_state() -> JSONResponse:
+    if holder.hub is None:
+        return JSONResponse({"connected": False, "log": [], "device": {}})
+    return JSONResponse(holder.hub.state)
+
+
+@app.post("/api/connect")
+async def api_connect() -> dict[str, Any]:
+    try:
+        hub = await holder.get()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "device": hub.state.get("device")}
+
+
+@app.post("/api/disconnect")
+async def api_disconnect() -> dict[str, Any]:
+    await holder.shutdown()
+    return {"ok": True}
+
+
+@app.post("/api/stop")
+async def api_stop() -> dict[str, Any]:
+    if holder.hub is not None:
+        await holder.hub.stop_everything()
+    return {"ok": True}
+
+
+@app.post("/api/drive/{act}")
+async def api_drive(act: str, pulses: int = 1) -> dict[str, Any]:
+    if act not in DRIVE_ACTS:
+        raise HTTPException(status_code=400, detail=f"act must be one of {sorted(DRIVE_ACTS)}")
+    hub = await holder.get()
+    await hub.drive(act, pulses)
+    return {"ok": True, "pulses": max(1, min(pulses, 10))}
+
+
+@app.post("/api/turn")
+async def api_turn(req: TurnRequest) -> dict[str, Any]:
+    hub = await holder.get()
+    try:
+        await hub.turn(req.direction, req.degrees)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "direction": req.direction, "degrees": req.degrees}
+
+
+@app.post("/api/goto")
+async def api_goto(req: GotoRequest) -> dict[str, Any]:
+    hub = await holder.get()
+    await hub.goto(req.x, req.y)
+    return {"ok": True}
+
+
+@app.post("/api/rooms")
+async def api_rooms(req: RoomsRequest) -> dict[str, Any]:
+    hub = await holder.get()
+    await hub.clean_rooms(req.rooms, req.count)
+    return {"ok": True}
+
+
+@app.post("/api/mode")
+async def api_mode(req: ModeRequest) -> dict[str, Any]:
+    hub = await holder.get()
+    await hub.set_mode(req.mode)
+    return {"ok": True}
+
+
+@app.post("/api/clean")
+async def api_clean() -> dict[str, Any]:
+    hub = await holder.get()
+    await hub.start_clean()
+    return {"ok": True}
+
+
+@app.post("/api/raw")
+async def api_raw(req: RawRequest) -> dict[str, Any]:
+    hub = await holder.get()
+    reply = await hub.send(req.rcp, req.body)
+    return {"ok": True, "reply": reply}
+
+
+# --------------------------------------------------------------------------------------
+# websocket
+# --------------------------------------------------------------------------------------
+@app.websocket("/ws")
+async def ws_endpoint(websocket: WebSocket) -> None:
+    await websocket.accept()
+    client_id = uuid4().hex[:8]
+    queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=32)
+    unsubscribe = None
+    if holder.hub is not None:
+        unsubscribe = holder.hub.subscribe(queue)
+    if holder.driver is None or holder.driver not in _live_connections:
+        holder.driver = client_id
+    _live_connections.add(client_id)
+
+    async def pump() -> None:
+        while True:
+            state = await queue.get()
+            await websocket.send_json({"type": "state", "is_driver": holder.driver == client_id, **state})
+
+    pump_task = asyncio.create_task(pump())
+    try:
+        await websocket.send_json(
+            {
+                "type": "state",
+                "is_driver": holder.driver == client_id,
+                **(holder.hub.state if holder.hub else {"connected": False, "device": {}, "log": []}),
+            }
+        )
+        while True:
+            message = json.loads(await websocket.receive_text())
+            kind = message.get("type")
+            if kind == "claim":
+                holder.driver = client_id
+                await websocket.send_json({"type": "lease", "is_driver": True})
+                continue
+            if holder.driver != client_id:
+                await websocket.send_json({"type": "error", "detail": "read-only: take control first"})
+                continue
+            await _dispatch(websocket, message)
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:  # noqa: BLE001 - never kill the server on a bad frame
+        _LOGGER.warning("ws error: %s", exc)
+    finally:
+        pump_task.cancel()
+        _live_connections.discard(client_id)
+        if unsubscribe:
+            unsubscribe()
+        if holder.driver == client_id:
+            holder.driver = None
+            # The driver vanishing while the robot moves is exactly the situation the
+            # dead-man switch exists for; make it immediate rather than waiting it out.
+            if holder.hub is not None and holder.hub.state.get("driving"):
+                try:
+                    await holder.hub.drive("stop")
+                except Exception:  # noqa: BLE001
+                    _LOGGER.warning("stop on driver disconnect failed", exc_info=True)
+
+
+_live_connections: set[str] = set()
+
+
+async def _dispatch(websocket: WebSocket, message: dict[str, Any]) -> None:
+    kind = message.get("type")
+    hub = await holder.get()
+    try:
+        match kind:
+            case "drive":
+                await hub.drive(str(message.get("act")), int(message.get("pulses", 1)))
+            case "turn":
+                await hub.turn(str(message.get("direction")), float(message.get("degrees", 45)))
+            case "stop":
+                await hub.stop_everything()
+            case "goto":
+                await hub.goto(int(message["x"]), int(message["y"]))
+            case "rooms":
+                await hub.clean_rooms([int(r) for r in message["rooms"]], int(message.get("count", 1)))
+            case "mode":
+                await hub.set_mode(str(message["mode"]))
+            case "clean":
+                await hub.start_clean()
+            case "raw":
+                reply = await hub.send(str(message["rcp"]), message.get("body"))
+                await websocket.send_json({"type": "reply", "reply": reply})
+            case _:
+                await websocket.send_json({"type": "error", "detail": f"unknown message {kind!r}"})
+    except Exception as exc:  # noqa: BLE001 - surface to the UI, keep the socket
+        await websocket.send_json({"type": "error", "detail": f"{type(exc).__name__}: {exc}"})
+
+
+# --------------------------------------------------------------------------------------
+# static UI
+# --------------------------------------------------------------------------------------
+if WEB_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")

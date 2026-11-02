@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+*.har
+*.pcap
+.ecovacs-client-id
+.tmp/
+nohup.out
+.ecovacs-account.json
