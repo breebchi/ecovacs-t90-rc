@@ -5,6 +5,7 @@ The point of this layer is to be a *stable seam*. Today `hub.py` shells out to
 protocol and the browser never notices. Keep the surface small and documented.
 
     GET  /api/state           current cached state + command log
+    GET  /api/map             decoded floorplan scene (cached; ?refresh=1 re-fetches)
     POST /api/connect         log in and open the MQTT session
     POST /api/disconnect      close it
     POST /api/stop            panic stop (always allowed, never throttled)
@@ -126,6 +127,21 @@ async def api_state() -> JSONResponse:
     if holder.hub is None:
         return JSONResponse({"connected": False, "log": [], "device": {}})
     return JSONResponse(holder.hub.state)
+
+
+@app.get("/api/map")
+async def api_map(refresh: bool = False) -> JSONResponse:
+    """The decoded floorplan, cached by map revision. Read-only and driver-independent."""
+    if holder.hub is None:
+        return JSONResponse({"connected": False, "map": None})
+    try:
+        scene = await holder.hub.ensure_map(refresh=refresh)
+    except Exception as exc:  # noqa: BLE001 - the UI needs the reason, not a stack trace
+        return JSONResponse(
+            {"connected": True, "map": None, "error": str(exc)},
+            status_code=502,
+        )
+    return JSONResponse({"connected": True, "map": scene})
 
 
 @app.post("/api/connect")
@@ -280,6 +296,8 @@ async def _dispatch(websocket: WebSocket, message: dict[str, Any]) -> None:
                 await hub.stop_everything()
             case "goto":
                 await hub.goto(int(message["x"]), int(message["y"]))
+            case "charge":
+                await hub.return_to_station()
             case "rooms":
                 await hub.clean_rooms([int(r) for r in message["rooms"]], int(message.get("count", 1)))
             case "mode":

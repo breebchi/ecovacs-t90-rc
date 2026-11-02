@@ -174,6 +174,7 @@ The T90 generation rejects the **V1** `clean` command and uses `clean_V2`.
 | pause | `clean_V2` | `{"act":"pause","content":{"type":""}}` | ✅ T90 PRO |
 | resume | `clean_V2` | `{"act":"resume","content":{}}` | ✅ T90 PRO |
 | stop *and dock* | `clean_V2` | `{"act":"stop_and_return"}` | ✅ T90 PRO |
+| **return to the charger** | `charge` | `{"act":"go"}` | 📖 T90 profile (`deebot-client` `Charge`); simulator-tested, not motion-tested here |
 | stop (in place) | `clean_V2` | `{"act":"stop","content":{"type":""}}` | ❌ **ignored** on T90 PRO |
 | **clean these rooms** | `clean_V2` | `{"act":"start","content":{"type":"freeClean","value":"1,3;1,7"}}` | ✅ T90 PRO |
 | **clean this point** | `clean_V2` | `{"act":"start","content":{"type":"mapPoint","value":"-2900,-5500"}}` | ✅ T80, ❓ T90 |
@@ -192,6 +193,10 @@ The T90 generation rejects the **V1** `clean` command and uses `clean_V2`.
 
 So: `1,3;1,7` means "room 3 once, then room 7 once".
 
+> `charge` is `deebot-client`'s `Charge` command (`{"act":"go"}`) and is listed by the T90
+> `twunby` profile. This repository tested it against `--simulate`, not by driving the real
+> robot; a reply of `30007` means the robot is already charging.
+
 ### 3.3 Modes and settings (what decides vacuum vs mop)
 
 | Goal | RCP | payload |
@@ -205,16 +210,18 @@ So: `1,3;1,7` means "room 3 once, then room 7 once".
 
 | Goal | RCP | payload | note |
 |---|---|---|---|
-| position | `getPos` | `["deebotPos","chargePos"]` | returns `x`, `y`, `a` (heading) — same frame as `mapPoint` |
+| position + station | `getPos` | `["deebotPos","chargePos"]` | returns `x`, `y`, `a` (heading) — same frame as `mapPoint`; `chargePos` is the charging station, exposed by the hub as `state.station` |
 | battery | `getBattery` | — | |
-| map list | `getCachedMapInfo` | — | gives `mid` (map id) + room table |
-| room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2** |
-| map info | `getMapInfo_V2` | `{"mid":"<mid>"}` | **V2**, pixel dimensions |
-| clean trace | `getMapTrace` | — | |
+| map list | `getCachedMapInfo` | — | gives `data.info[]` with `mid`, `using`, `angle`; room names are in `getMapSet_V2` |
+| map info | `getMapInfo_V2` | `{"mid":"<mid>","type":"0"}` | **V2**; `type` is required (`20011` without it). Base64+zstd JSON of **vector layers in millimetres** — no bitmap |
+| room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2**; `ar` = rooms, also `vw`/`mw` = virtual walls / no-mop zones. Base64+zstd JSON of room records, no polygons |
+| clean trace | `getMapTrace` | `{"pointCount":200,"traceStart":0}` | base64+zstd 5-byte points; not the floorplan |
 | old map endpoints | `getMajorMap`, `getMapSubSet`, `getMapImage` | | ❌ `20003` on T90 |
+| minor map | `getMinorMap` | `{"mid":"<mid>","type":"ol","pieceIndex":0}` | ❌ `20005 get minor map fail`; no major/minor capability in the T90 profile |
 
 The V1 map endpoints return `rcp not support` on this generation — anything that renders a map
-must go through the `_V2` family.
+must go through the `_V2` family. The floorplan is vector data; see
+[`map-format.md`](map-format.md) for every field and the decoder.
 
 ---
 
@@ -232,10 +239,10 @@ These are what `tools/probe.py` is for. Ordered by how much they block the proje
    *Test:* compare with `getPos` before/after; try `a=0` vs `a=<current>`.
 4. **Rate limit.** Minimum interval between `move` commands before the robot drops them.
    *Test:* burst 20 commands at 50/100/200 ms and see which replies error.
-5. **Coordinate frame.** Units of `mapPoint` (mm? cm?) and origin; and how the app maps a
-   tap on the rendered map image to that value. *Test:* read `getPos` → send `mapPoint` with
-   a small offset → read `getPos` again; and diff `getMapInfo_V2` pixel dims against the
-   `mapPoint` range.
+5. **Coordinate frame.** **Answered for the map:** millimetres, shared by `getPos`,
+   `mapPoint` and `getMapInfo_V2`; there is no pixel frame. See
+   [`map-format.md`](map-format.md) §6. Still to measure: rotated maps (`angle` 90/180/270)
+   and real `mapPoint` placement accuracy.
 6. **Mop-only at a point.** Does `mapPoint` honour `setWorkMode`, or does it always run the
    current global clean preference? *Test:* set `mop`, send `mapPoint`, observe.
 7. **Local network channel.** Does the robot listen on anything on the LAN? A camera model

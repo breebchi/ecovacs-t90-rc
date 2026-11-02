@@ -8,3 +8,7 @@ __pycache__/
 .tmp/
 nohup.out
 .ecovacs-account.json
+
+# Map dumps and the gateway's floorplan cache reveal the flat's layout. Keep them local.
+docs/map-raw/
+.cache/

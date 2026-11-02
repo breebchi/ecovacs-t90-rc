@@ -20,6 +20,81 @@
 
 <div class="banner info" id="banner"></div>
 
+<!-- ---------------- map ---------------- -->
+<section class="panel map-panel">
+  <div class="map-head">
+    <h2>Map</h2>
+    <span class="sub" id="map-meta">not loaded</span>
+    <div class="map-mode" role="group" aria-label="Map tap mode">
+      <span class="map-mode-label">tap mode</span>
+      <button type="button" id="map-mode-point" class="map-mode-btn is-active" data-map-mode="point" aria-pressed="true" title="click the map to select a point target">Point</button>
+      <button type="button" id="map-mode-room" class="map-mode-btn" data-map-mode="room" aria-pressed="false" title="tap room polygons to add or remove them">Room</button>
+    </div>
+    <span class="grow"></span>
+    <button id="btn-charge" disabled title="take control first">Return to station</button>
+    <button id="btn-map-reload" disabled title="re-fetch the floorplan from the robot">Reload map</button>
+  </div>
+  <div class="map-wrap" id="map-wrap">
+    <canvas id="map-canvas" aria-label="Floorplan — click to select a target"></canvas>
+    <div class="map-empty" id="map-empty">Connect to load the floorplan.</div>
+  </div>
+
+  <div class="map-readouts">
+    <div class="map-readout">
+      <span class="key">pointer</span>
+      <span class="val" id="map-hover">move over the map</span>
+    </div>
+    <div class="map-readout">
+      <span class="key" id="map-target-key">target</span>
+      <span class="val" id="map-target-xy">click the map to select</span>
+    </div>
+    <div class="map-readout">
+      <span class="key" id="map-distance-key">distance</span>
+      <span class="val" id="map-target-dist">—</span>
+    </div>
+    <div class="map-readout">
+      <span class="key" id="map-room-key">room</span>
+      <span class="val" id="map-target-room">—</span>
+    </div>
+    <span class="grow"></span>
+    <label class="dry-run" title="Confirming prints the payload instead of sending it; the robot is never commanded in this mode.">
+      <input type="checkbox" id="map-dry-run">
+      Dry run — print only, never send
+    </label>
+  </div>
+
+  <div class="map-confirm" id="map-confirm" hidden>
+    <div class="map-confirm-body">
+      <div class="map-confirm-head">
+        <span class="map-confirm-title" id="map-confirm-title">Confirm target</span>
+        <code id="map-confirm-value">—</code>
+      </div>
+      <div class="map-confirm-payload"><code id="map-confirm-payload">—</code></div>
+      <div class="map-confirm-warn" id="map-confirm-warn" hidden></div>
+      <div class="map-confirm-ro" id="map-confirm-ro" hidden>
+        Read-only view — take control first.
+        <button type="button" id="btn-map-claim">Take control</button>
+      </div>
+    </div>
+    <div class="map-confirm-actions">
+      <button type="button" id="btn-map-confirm" class="primary">Confirm — send robot</button>
+      <button type="button" id="btn-map-cancel">Cancel</button>
+    </div>
+  </div>
+
+  <p class="hint" id="map-hint">
+    Vector floorplan from <code>getMapInfo_V2</code>; room names/centres from
+    <code>getMapSet_V2</code>. The robot marker updates live. <strong>Point</strong> mode
+    hovers/clicks a millimetre target; <strong>Room</strong> mode shows each room's name and
+    id, and taps add or remove rooms so several can be cleaned together. In both modes the
+    first click only selects — nothing is sent until you confirm. A room clean uses the
+    count below (per selected room) and the robot's <em>current</em> work mode, shown in the
+    confirmation. <strong>Dry run</strong> prints the payload instead of sending it. The
+    blue house is the charging station; <strong>Return to station</strong> sends
+    <code>charge {"act":"go"}</code>.
+  </p>
+</section>
+
 <div class="grid">
 
   <!-- ---------------- drive ---------------- -->
@@ -141,6 +216,7 @@
 
 </div>
 
+<script src="/static/viewport.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

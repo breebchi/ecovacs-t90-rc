@@ -21,6 +21,7 @@ environment, or from flags — in that order of convenience:
 
     python tools/probe.py devices                       # what the cloud says you own
     python tools/probe.py dump                          # live state, map, position
+    python tools/probe.py mapdump                       # map replies + decoded JSON (read-only)
     python tools/probe.py raw getPos '["deebotPos"]'    # arbitrary RCP, raw reply
     python tools/probe.py goto -2900 -5500              # clean_V2 / mapPoint
     python tools/probe.py rooms 3 7                     # clean_V2 / freeClean
@@ -55,6 +56,7 @@ import math
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,7 @@ try:
     from deebot_client.api_client import ApiClient
     from deebot_client.authentication import Authenticator
     from deebot_client.commands.json.custom import CustomCommand
+    from deebot_client.commands.json.map import GetCachedMapInfo, GetMapInfoV2, GetMapSetV2
     from deebot_client.device import Device
     from deebot_client.events import (
         BatteryEvent,
@@ -89,6 +92,7 @@ if str(_ROOT) not in sys.path:
 from server.auth import create_authenticator  # noqa: E402
 from server.acts import describe_acts, explain_code, move_payload, to_firmware  # noqa: E402
 from server.env import load_env_file  # noqa: E402
+from server import mapdata  # noqa: E402
 from server.replies import reply_body, reply_code, reply_headers, reply_message  # noqa: E402
 
 DEFAULT_COUNTRY = os.environ.get("ECOVACS_COUNTRY", "DE")
@@ -270,6 +274,38 @@ class Session:
                     print(f"      hint: {hint}")
                     print(f"            valid acts: {describe_acts()}")
                 print(f"      raw: {json.dumps(reply)[:400]}")
+        return reply, rtt
+
+    async def send_map(
+        self,
+        name: str,
+        body: dict[str, Any] | list[Any] | None = None,
+        *,
+        quiet: bool = False,
+    ) -> tuple[dict[str, Any], float]:
+        """Map RCPs via the library's typed commands.
+
+        `CustomCommand` re-dispatches its reply through the message layer; for
+        `getMapSet_V2` that lands in a stale V1-shaped handler and prints a parse traceback.
+        The typed commands parse the real V2 shapes, so `mapdump` stays quiet.
+        """
+        device = await self.open_robot()
+        args = body if isinstance(body, dict) else {}
+        if name == "getCachedMapInfo":
+            command: Any = GetCachedMapInfo()
+        elif name == "getMapInfo_V2":
+            command = GetMapInfoV2(str(args.get("mid", "")))
+        elif name == "getMapSet_V2":
+            command = GetMapSetV2(str(args.get("mid", "")), str(args.get("type", "ar")))
+        else:
+            return await self.send(name, body, quiet=quiet)
+        sent_at = time.monotonic()
+        reply = await device.execute_command(command)
+        rtt = time.monotonic() - sent_at
+        if not quiet:
+            code = reply_code(reply)
+            verdict = "ok" if code == 0 else f"code={code}"
+            print(f"  {name:<14} {json.dumps(body) if body is not None else '':<52} -> {verdict}  {rtt * 1000:.0f} ms")
         return reply, rtt
 
 
@@ -598,21 +634,231 @@ async def cmd_acts(args: argparse.Namespace) -> int:
         return 1
 
 
-async def cmd_map(args: argparse.Namespace) -> int:
-    """Dump the V2 map data: cached info, room set, trace. Basis for a click-to-clean UI."""
+MAP_TRACE_PAGE_POINTS = 200
+
+
+async def cmd_mapdump(args: argparse.Namespace) -> int:
+    """Fetch and decode the V2 map payloads. Strictly read-only.
+
+    The only RCPs this command can send are the four in the loop below (plus ``getPos``
+    when ``--pose`` is asked for). There is no ``--yes`` path and no call into the motion
+    helpers, so a mapdump cannot move the robot.
+    """
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    problems: list[str] = []
+    requests: dict[str, dict[str, Any]] = {}
+
     async with Session(args) as sess:
-        device = await sess.open_robot()
-        out: dict[str, Any] = {}
-        for rcp, body in (
-            ("getCachedMapInfo", None),
-            ("getMapSet_V2", {"mid": args.mid, "type": "ar"}) if args.mid else ("getCachedMapInfo", None),
-            ("getMapTrace", None) if args.trace else ("getBattery", None),
-        ):
+        await sess.open_robot()
+
+        async def fetch(name: str, body: Any) -> Any:
             try:
-                out[rcp] = (await sess.send(rcp, body))[0]
-            except Exception as exc:  # noqa: BLE001
-                out[rcp] = {"error": f"{type(exc).__name__}: {exc}"}
-        print(json.dumps(out, indent=2))
+                reply, rtt = await sess.send_map(name, body, quiet=True)
+            except Exception as exc:  # noqa: BLE001 - one failed RCP must not lose the dump
+                reply, rtt = {"error": f"{type(exc).__name__}: {exc}"}, 0.0
+            _write_json(out_dir / f"{name}.json", reply)
+            requests[name] = {
+                "body": body,
+                "code": reply_code(reply),
+                "msg": reply_message(reply),
+                "rtt_ms": round(rtt * 1000),
+                "raw_file": f"{name}.json",
+            }
+            verdict = "ok" if reply_code(reply) == 0 else f"code={reply_code(reply)}"
+            print(f"  {name:<18} {verdict:<9} {rtt * 1000:>5.0f} ms  -> {name}.json")
+            if reply_code(reply) not in (0, None):
+                print(f"      msg: {reply_message(reply)}")
+            return reply
+
+        cached_reply = await fetch("getCachedMapInfo", None)
+        if reply_code(cached_reply) != 0:
+            print("cannot select a map: getCachedMapInfo failed", file=sys.stderr)
+            return 1
+
+        try:
+            active = mapdata.select_active_map(cached_reply, args.mid)
+            mid = mapdata.map_id(active)
+        except mapdata.MapDataError as exc:
+            print(f"cannot select a map: {exc}", file=sys.stderr)
+            return 1
+
+        info_body = {"mid": mid, "type": "0"}
+        set_body = {"mid": mid, "type": "ar"}
+        trace_body = {"pointCount": MAP_TRACE_PAGE_POINTS, "traceStart": 0}
+        info_reply = await fetch("getMapInfo_V2", info_body)
+        set_reply = await fetch("getMapSet_V2", set_body)
+        trace_reply = await fetch("getMapTrace", trace_body)
+
+        pose_reply: Any = None
+        if args.pose:
+            pose_reply = await fetch("getPos", ["deebotPos", "chargePos"])
+
+        # -- decode --------------------------------------------------------------------
+        info_data = _reply_data(info_reply)
+        decoded_info: dict[str, Any] | None = None
+        if reply_code(info_reply) == 0 and isinstance(info_data.get("info"), str):
+            try:
+                decoded_info = mapdata.decode_map_info(info_data["info"])
+                _write_json(out_dir / "map-info.decoded.json", decoded_info)
+            except mapdata.MapDataError as exc:
+                problems.append(f"getMapInfo_V2 could not be decoded: {exc}")
+        else:
+            problems.append("getMapInfo_V2 returned no data.info string")
+
+        if decoded_info is not None:
+            declared = info_data.get("infoSize")
+            actual = decoded_info["decompressed_bytes"]
+            if isinstance(declared, int) and declared != actual:
+                problems.append(
+                    f"getMapInfo_V2 infoSize={declared} does not match the {actual} "
+                    "decompressed bytes"
+                )
+
+        set_data = _reply_data(set_reply)
+        decoded_set: dict[str, Any] | None = None
+        if reply_code(set_reply) == 0 and isinstance(set_data.get("subsets"), str):
+            try:
+                decoded_set = mapdata.decode_map_set(set_data["subsets"])
+                _write_json(out_dir / "map-set.decoded.json", decoded_set)
+            except mapdata.MapDataError as exc:
+                problems.append(f"getMapSet_V2 could not be decoded: {exc}")
+        else:
+            problems.append("getMapSet_V2 returned no data.subsets string")
+
+        if decoded_set is not None:
+            declared = set_data.get("infoSize")
+            actual = decoded_set["decompressed_bytes"]
+            if isinstance(declared, int) and declared != actual:
+                problems.append(
+                    f"getMapSet_V2 infoSize={declared} does not match the {actual} "
+                    "decompressed bytes"
+                )
+
+        trace_data = _reply_data(trace_reply)
+        decoded_trace: dict[str, Any] | None = None
+        if reply_code(trace_reply) == 0:
+            try:
+                decoded_trace = mapdata.decode_trace(
+                    trace_data.get("traceValue"),
+                    start=_int_or_zero(trace_data.get("traceStart")),
+                    total=_int_or_zero(trace_data.get("totalCount")),
+                )
+                _write_json(out_dir / "map-trace.decoded.json", decoded_trace)
+            except mapdata.MapDataError as exc:
+                problems.append(f"getMapTrace could not be decoded: {exc}")
+        else:
+            problems.append("getMapTrace failed")
+
+        pose_data = _reply_data(pose_reply) if pose_reply is not None else None
+
+        # -- summary -------------------------------------------------------------------
+        summary: dict[str, Any] = {
+            "generated_at": _utc_now(),
+            "map": {
+                "mid": mid,
+                "name": active.get("name", ""),
+                "angle_deg": active.get("angle", 0),
+                "using": active.get("using"),
+                "userUsing": active.get("userUsing"),
+                "backupId": active.get("backupId"),
+                "selection": "override" if args.mid else "active",
+            },
+            "requests": requests,
+        }
+        if decoded_info is not None:
+            summary["map_info"] = {
+                "raw_file": "getMapInfo_V2.json",
+                "declared_size": info_data.get("infoSize"),
+                "compression": decoded_info["compression"],
+                "compressed_bytes": decoded_info["compressed_bytes"],
+                "decompressed_bytes": decoded_info["decompressed_bytes"],
+                "layer_count": decoded_info["layer_count"],
+                "layers": [
+                    {
+                        "type": layer["type"],
+                        "meaning": layer["meaning"],
+                        "entry_count": layer["entry_count"],
+                        "point_count": layer["point_count"],
+                    }
+                    for layer in decoded_info["layers"]
+                ],
+                "bounds": decoded_info["bounds"],
+            }
+        if decoded_set is not None:
+            summary["map_set"] = {
+                "raw_file": "getMapSet_V2.json",
+                "declared_size": set_data.get("infoSize"),
+                "compression": decoded_set["compression"],
+                "compressed_bytes": decoded_set["compressed_bytes"],
+                "decompressed_bytes": decoded_set["decompressed_bytes"],
+                "room_count": decoded_set["room_count"],
+                "rooms": [
+                    {
+                        "id": room["id"],
+                        "name": room["name"],
+                        "center_x_mm": room["center_x_mm"],
+                        "center_y_mm": room["center_y_mm"],
+                    }
+                    for room in decoded_set["rooms"]
+                ],
+            }
+        if decoded_trace is not None:
+            summary["map_trace"] = {
+                "raw_file": "getMapTrace.json",
+                "start": decoded_trace["start"],
+                "total_count": decoded_trace["total_count"],
+                "point_count": decoded_trace["point_count"],
+                "compression": decoded_trace["compression"],
+                "compressed_bytes": decoded_trace["compressed_bytes"],
+                "decompressed_bytes": decoded_trace["decompressed_bytes"],
+            }
+        if pose_data is not None:
+            summary["pose"] = pose_data
+        _write_json(out_dir / "summary.json", summary)
+
+        # -- report --------------------------------------------------------------------
+        selection = "override" if args.mid else "active"
+        print(
+            f"\nmap        : {mid} {active.get('name', '')!r} "
+            f"angle={active.get('angle', 0)}° ({selection})"
+        )
+        if decoded_info is not None:
+            layers = ", ".join(
+                f"{layer['meaning']} {layer['entry_count']}/{layer['point_count']}pts"
+                for layer in decoded_info["layers"]
+            )
+            print(f"map info   : {decoded_info['layer_count']} layer(s): {layers}")
+            print(f"             {mapdata.bounds_text(decoded_info['bounds'])}")
+        if decoded_set is not None:
+            ids = ", ".join(str(room["id"]) for room in decoded_set["rooms"])
+            print(
+                f"map set    : {decoded_set['room_count']} rooms (ids {ids}); "
+                "polygons live in map info, not here"
+            )
+        if decoded_trace is not None:
+            print(
+                f"map trace  : {decoded_trace['point_count']} points "
+                f"(traceStart={decoded_trace['start']}, "
+                f"totalCount={decoded_trace['total_count']})"
+            )
+        print(f"wrote      : {out_dir} (raw replies, decoded JSON, summary.json)")
+        print()
+        if decoded_info is not None:
+            print("floorplan  : vector outlines in millimetres — no bitmap and no pixel dimensions.")
+            print("transform  : none between map and robot frames; the UI only needs a viewport")
+            print("             scale/offset (and the map angle). See docs/map-format.md.")
+        else:
+            print("floorplan  : not decoded — see the problems below; raw replies are still written.")
+        print()
+        print(f"!! {out_dir} reveals the flat's layout and room names.")
+        print("!! Keep map dumps out of git; the default docs/map-raw/ is gitignored.")
+
+    if problems:
+        print("\nproblems:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -743,6 +989,31 @@ def _require_yes(args: argparse.Namespace, what: str) -> None:
         sys.exit(f"refusing to {what} without --yes (this physically moves the robot)")
 
 
+def _write_json(path: Path, value: Any) -> None:
+    """Write one reply or decoded payload, preserving non-ASCII room names."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _reply_data(reply: Any) -> dict[str, Any]:
+    data = reply_body(reply).get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def _parse_steps(spec: str) -> list[tuple[str, int]]:
     """forward:1500,turnLeft:800,stop:300 -> [('forward',1500), ...]"""
     steps: list[tuple[str, int]] = []
@@ -847,10 +1118,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("mode", help="e.g. vacuum | mop | vacuumAndMop (must match the enum on your firmware)")
     p.set_defaults(func=cmd_mode)
 
-    p = sub.add_parser("map", parents=[common], help="dump V2 map data")
-    p.add_argument("--mid", help="map id (from getCachedMapInfo) to fetch the room set for")
-    p.add_argument("--trace", action="store_true", help="also fetch the clean trace")
-    p.set_defaults(func=cmd_map)
+    p = sub.add_parser(
+        "mapdump",
+        parents=[common],
+        help="dump and decode all V2 map payloads (read-only: cannot move the robot)",
+    )
+    p.add_argument("--mid", help="map id override (default: discover the active map)")
+    p.add_argument(
+        "--out",
+        default="docs/map-raw",
+        help="directory for raw replies + decoded JSON (default docs/map-raw)",
+    )
+    p.add_argument(
+        "--pose",
+        action="store_true",
+        help="also fetch getPos, as a frame anchor (still read-only)",
+    )
+    p.set_defaults(func=cmd_mapdump)
 
     return parser
 

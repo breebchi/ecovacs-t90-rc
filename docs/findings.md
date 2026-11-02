@@ -23,7 +23,7 @@ Record the device facts first, then one row per experiment.
 Login note: this account is gated by Ecovacs error 1013 (risk check) and needs the
 `tools/login.py` flow once. After that the cached token works and 1013 never reappears.
 
-### Map and rooms (read from `getCachedMapInfo`, map usage)
+### Map and rooms (map id from `getCachedMapInfo`; names from `getMapSet_V2`)
 
 | room | id |
 |---|---|
@@ -223,3 +223,22 @@ REA/JADX hits worth recording (class name, method, the payload it builds):
 | APK artifact | what it revealed |
 |---|---|
 | | |
+
+### E11 — map payloads (M1)  ✅ answered
+
+`probe.py mapdump --pose` on the docked robot, fw 1.103.0. Full schema in
+[`map-format.md`](map-format.md); raw dumps stay in gitignored `docs/map-raw/`.
+
+| payload | result |
+|---|---|
+| `getCachedMapInfo` | `data.info[]` (4 slots); active `mid=1864469219`, `name="Map 1"`, `angle=0`, `using=1`, `userUsing=1`; empty slots `mid="0"` |
+| `getMapInfo_V2` | `type:"0"` required. `data.info` = base64+zstd → 6,666 B JSON: **vector layers in mm** — outline (8 entries/78 pts), room polygons (8/121), block lines (8/427) |
+| `getMapSet_V2` | `type:"ar"`; `subsets` = base64+zstd → 562 B JSON: 8 room records × 12 string fields (id, name, centre mm, settings); no polygons |
+| `getMapTrace` | `pointCount/traceStart` accepted; `totalCount=0`, `traceValue=""` while docked (valid empty trace) |
+| `getMinorMap` | `20005 get minor map fail`; T90 profile has no major/minor capability |
+| `getMapSet_V2` `vw`/`mw` | accepted; virtual walls return data, no-mop zones return `[]` |
+
+Answers: **no bitmap is discoverable** and **there is no pixel frame** — geometry is already
+millimetres in the `getPos`/`mapPoint` frame. Outline bounds 10.90 × 9.25 m; every
+`getMapSet_V2` room centre falls inside its `getMapInfo_V2` polygon. No transform is needed
+for map↔robot; only viewport scale/offset + y-flip (+ map `angle`).

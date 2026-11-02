@@ -6,12 +6,24 @@
  */
 
 const $ = (id) => document.getElementById(id);
+const { fitMap, projectPoint, unprojectPoint, pointInBounds, roomAtPoint } = MapViewport;
 
 let socket = null;
 let retryMs = 800;
 let isDriver = false;
+let driverKnown = false;
 let pendingStep = true;
 let lastPosition = null;
+let lastState = null;
+
+let mapScene = null;
+let mapLoading = false;
+let mapRetryAt = 0;
+let mapDrawQueued = false;
+let mapTarget = null; // {x, y} in whole millimetres — Point mode, never sent until confirmed
+let roomTargets = []; // room-layer entries — Room mode, multi-select, never sent until confirmed
+let mapMode = "point"; // "point" | "room" — one tap means exactly one action
+let mapHover = null;  // {x, y, screenX, screenY, inBounds} — preview only
 
 // ---------------------------------------------------------------------------------
 // websocket
@@ -27,6 +39,7 @@ function connect() {
 
   socket.onclose = () => {
     setBadge("conn-badge", "offline", "bad");
+    clearSelection();
     release();
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 1.6, 8000);
@@ -56,11 +69,18 @@ function send(payload) {
 }
 
 function setDriver(value) {
+  // State frames carry is_driver every time; only react when the lease actually changes so a
+  // banner (e.g. a dry-run result) is not wiped by the next frame.
+  const changed = !driverKnown || value !== isDriver;
+  driverKnown = true;
   isDriver = value;
   document.querySelectorAll(".pad button").forEach((b) => {
     b.disabled = !value;
   });
   $("btn-panic").disabled = !value;
+  updateTargetUi();
+  updateChargeButton();
+  if (!changed) return;
   if (!value) {
     showBanner("Read-only view — another tab is driving, or you have not taken control.", "info");
   } else {
@@ -72,6 +92,8 @@ function setDriver(value) {
 // rendering
 // ---------------------------------------------------------------------------------
 function renderState(s) {
+  lastState = s;
+  maybeLoadMap(s);
   $("device-name").textContent = s.device?.name
     ? `${s.device.name} · ${s.device.class ?? "?"}`
     : "not connected";
@@ -95,7 +117,8 @@ function renderState(s) {
     ? `x=${Math.round(s.position.x)} y=${Math.round(s.position.y)} a=${Math.round(s.position.a)}°`
     : "—";
   if (s.limits?.watchdog_ms) $("wd-ms").textContent = s.limits.watchdog_ms;
-  if (s.limits?.pulse_gap_ms) $("pulse-gap").textContent = s.limits.pulse_gap_ms;
+  const pulseGap = $("pulse-gap");
+  if (pulseGap && s.limits?.pulse_gap_ms) pulseGap.textContent = s.limits.pulse_gap_ms;
   if (s.position) {
     if (pendingStep && lastPosition && (s.position.x !== lastPosition.x || s.position.y !== lastPosition.y)) {
       const dx = s.position.x - lastPosition.x;
@@ -111,6 +134,9 @@ function renderState(s) {
   renderLog(s.log ?? []);
   $("btn-disconnect").disabled = !connected;
   $("btn-connect").disabled = connected;
+  updateTargetUi();
+  updateChargeButton();
+  scheduleMapDraw();
 }
 
 function renderLog(entries) {
@@ -164,6 +190,893 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function escapeAttr(s) { return escapeHtml(s); }
+
+// ---------------------------------------------------------------------------------
+// map
+// ---------------------------------------------------------------------------------
+const mapCanvas = $("map-canvas");
+const mapCtx = mapCanvas.getContext("2d");
+const ROOM_FILLS = [
+  "rgba(53,208,186,.14)",
+  "rgba(80,150,220,.14)",
+  "rgba(232,134,60,.13)",
+  "rgba(180,120,220,.13)",
+  "rgba(78,201,123,.13)",
+  "rgba(220,120,160,.13)",
+];
+
+function maybeLoadMap(state) {
+  if (!state.connected) {
+    if (mapScene) {
+      mapScene = null;
+      mapHover = null;
+      clearSelection();
+      updateHoverUi();
+      updateMapMeta();
+      scheduleMapDraw();
+    }
+    if (!mapLoading) {
+      $("map-empty").hidden = false;
+      $("map-empty").textContent = "Connect to load the floorplan.";
+      $("map-meta").textContent = "not loaded";
+      $("btn-map-reload").disabled = true;
+    }
+    return;
+  }
+  const summary = state.map || {};
+  const stale = mapScene && summary.mid && mapScene.mid !== summary.mid;
+  if (stale && (mapTarget || roomTargets.length)) {
+    clearSelection("Map changed — pick a new target or room.");
+  }
+  const needs = !mapScene || stale || summary.loaded === false;
+  if (!needs || mapLoading || Date.now() < mapRetryAt) return;
+  loadMap(false);
+}
+
+async function loadMap(force = false) {
+  if (mapLoading) return;
+  mapLoading = true;
+  $("btn-map-reload").disabled = true;
+  if (!mapScene) {
+    $("map-meta").textContent = "loading…";
+    $("map-empty").hidden = false;
+    $("map-empty").textContent = "Loading floorplan…";
+  }
+  try {
+    const response = await fetch(`/api/map${force ? "?refresh=1" : ""}`, { cache: "no-store" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !payload.map) {
+      throw new Error(payload.error || `map request failed (${response.status})`);
+    }
+    if (!lastState?.connected) return;  // disconnected while the request was in flight
+    const hadSelection = !!mapTarget || roomTargets.length > 0;
+    mapScene = payload.map;
+    mapHover = null;
+    mapRetryAt = 0;
+    // A reload can change the floorplan geometry or map id underneath a pending selection.
+    if (hadSelection) clearSelection("Map reloaded — pick a new target or room.");
+    $("map-empty").hidden = true;
+    $("btn-map-reload").disabled = false;
+    updateHoverUi();
+    updateMapMeta();
+    scheduleMapDraw();
+  } catch (error) {
+    if (!lastState?.connected) return;
+    mapRetryAt = Date.now() + 4000;
+    $("map-meta").textContent = "map unavailable";
+    $("map-empty").hidden = false;
+    $("map-empty").textContent = `Map unavailable: ${error.message}. Retrying…`;
+    $("btn-map-reload").disabled = false;
+  } finally {
+    mapLoading = false;
+  }
+}
+
+function updateMapMeta() {
+  if (!mapScene) {
+    $("map-meta").textContent = "not loaded";
+    return;
+  }
+  const bounds = mapScene.bounds || {};
+  const size = bounds.width && bounds.height
+    ? ` · ${(bounds.width / 1000).toFixed(2)} × ${(bounds.height / 1000).toFixed(2)} m`
+    : "";
+  const source = mapScene.source ? ` · ${mapScene.source === "live" ? "live" : "cached"}` : "";
+  $("map-meta").textContent =
+    `${mapScene.name || mapScene.mid} · ${(mapScene.rooms ?? []).length} rooms${size}${source}`;
+}
+
+function scheduleMapDraw() {
+  if (mapDrawQueued) return;
+  mapDrawQueued = true;
+  requestAnimationFrame(() => {
+    mapDrawQueued = false;
+    drawMap();
+  });
+}
+
+// -- map selection (M3 point / M4 room) ---------------------------------------------
+// A tap only *selects*. In Point mode it selects a millimetre target; in Room mode it
+// selects the room polygon under the finger. The only sends are confirmTarget() /
+// confirmRoom(), behind the confirmation bar and the dry-run switch. (The manual
+// Go-to-point and Rooms fields in Spot cleaning remain separate escape hatches.)
+
+function canvasGeometry() {
+  if (!mapScene) return null;
+  const rect = mapCanvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const view = fitMap(mapScene, rect.width, rect.height);
+  if (!view || !(view.scale > 0)) return null;
+  return { rect, view };
+}
+
+function mapPointAtEvent(event, geometry) {
+  const screenX = event.clientX - geometry.rect.left;
+  const screenY = event.clientY - geometry.rect.top;
+  const [x, y] = unprojectPoint(geometry.view, screenX, screenY);
+  return { x: Math.round(x), y: Math.round(y), screenX, screenY };
+}
+
+function mapPointPayload(x, y) {
+  return { act: "start", content: { type: "mapPoint", value: `${x},${y}` } };
+}
+
+/* freeClean carries one "<count>,<room>" pair per room, separated by semicolons. */
+function roomCleanValue(count, roomIds) {
+  return roomIds.map((roomId) => `${count},${roomId}`).join(";");
+}
+
+function roomCleanPayload(count, roomIds) {
+  return { act: "start", content: { type: "freeClean", value: roomCleanValue(count, roomIds) } };
+}
+
+function roomIdOf(room) {
+  const id = Number(room?.room_id);
+  return Number.isInteger(id) ? id : null;
+}
+
+function roomLabel(room) {
+  if (room?.name) return room.name;
+  const id = roomIdOf(room);
+  return id == null ? "room" : `room ${id}`;
+}
+
+/* The robot does not care about tap order and a stable payload is easier to preview, so
+ * selected rooms are displayed and sent in ascending room-id order. */
+function selectedRoomEntries() {
+  return [...roomTargets].sort((a, b) => (roomIdOf(a) ?? 0) - (roomIdOf(b) ?? 0));
+}
+
+function roomSelectionList(rooms) {
+  return rooms.map((room) => `${roomLabel(room)} (room ${roomIdOf(room)})`).join(", ");
+}
+
+function roomSelectionLine(rooms, count, workMode) {
+  const countText = count == null ? "invalid" : String(count);
+  if (rooms.length === 1) {
+    return `Clean ${roomLabel(rooms[0])} (room ${roomIdOf(rooms[0])}) · count ${countText} · ` +
+      `work mode ${workMode ?? "unknown"}`;
+  }
+  return `Clean ${rooms.length} rooms: ${roomSelectionList(rooms)} · count ${countText} each · ` +
+    `work mode ${workMode ?? "unknown"}`;
+}
+
+/* The count control in Spot cleaning is the single source of truth for both the manual
+ * Rooms escape hatch and a room clean. Do not add a second one here. */
+function roomCount() {
+  const raw = Number($("rooms-count").value);
+  return Number.isInteger(raw) && raw >= 1 && raw <= 5 ? raw : null;
+}
+
+function currentWorkMode() {
+  const value = lastState?.work_mode;
+  return value == null || value === "" ? null : String(value);
+}
+
+function targetRoom() {
+  return mapTarget && mapScene ? roomAtPoint(mapScene, mapTarget.x, mapTarget.y) : null;
+}
+
+function targetDistanceMm() {
+  const position = lastState?.position;
+  if (!mapTarget || !position) return null;
+  return Math.hypot(mapTarget.x - position.x, mapTarget.y - position.y);
+}
+
+function stationDistanceMm() {
+  const position = lastState?.position;
+  const station = lastState?.station;
+  if (!position || !station) return null;
+  if (![position.x, position.y, station.x, station.y].every(Number.isFinite)) return null;
+  return Math.hypot(position.x - station.x, position.y - station.y);
+}
+
+function updateChargeButton() {
+  const button = $("btn-charge");
+  const connected = !!lastState?.connected;
+  const distance = stationDistanceMm();
+  const atStation = distance != null && distance < 75;
+  button.disabled = !isDriver || !connected || atStation;
+  if (!isDriver) button.title = "take control first (read-only view)";
+  else if (!connected) button.title = "not connected";
+  else if (atStation) button.title = "already at the charging station";
+  else button.title = 'send charge {"act":"go"} — return to the charging station';
+}
+
+function updateMapModeUi() {
+  document.querySelectorAll("[data-map-mode]").forEach((button) => {
+    const active = button.dataset.mapMode === mapMode;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  mapCanvas.classList.toggle("room-mode", mapMode === "room");
+  mapCanvas.setAttribute(
+    "aria-label",
+    mapMode === "room" ? "Floorplan — tap rooms to select them" : "Floorplan — click to select a target",
+  );
+}
+
+function setMapMode(mode) {
+  if (mode !== "point" && mode !== "room") return;
+  if (mode === mapMode) return;
+  mapMode = mode;
+  clearSelection(); // a tap must never carry a target across modes
+  updateMapModeUi();
+  updateHoverUi();
+  updateTargetUi();
+  scheduleMapDraw();
+  showBanner(
+    mode === "room"
+      ? "Room mode — hover a room, tap to add/remove it, then confirm. Taps never send."
+      : "Point mode — hover the map, click to select, then confirm. Clicks never send.",
+    "info",
+  );
+}
+
+function updateHoverUi() {
+  const el = $("map-hover");
+  if (!mapScene) {
+    el.textContent = "no map";
+    el.classList.remove("warn");
+    return;
+  }
+  if (!mapHover) {
+    el.textContent = mapMode === "room" ? "move over a room" : "move over the map";
+    el.classList.remove("warn");
+    return;
+  }
+  if (mapMode === "room") {
+    const room = mapHover.inBounds ? roomAtPoint(mapScene, mapHover.x, mapHover.y) : null;
+    const where = !mapHover.inBounds
+      ? "outside bounds"
+      : room
+        ? `${roomLabel(room)} (room ${roomIdOf(room)})`
+        : "no room here";
+    el.textContent = `x=${mapHover.x} y=${mapHover.y} · ${where}`;
+    el.classList.toggle("warn", !mapHover.inBounds || !room);
+    return;
+  }
+  const room = roomAtPoint(mapScene, mapHover.x, mapHover.y);
+  const where = !mapHover.inBounds
+    ? "outside bounds"
+    : room
+      ? (room.name || `room ${room.room_id}`)
+      : "outside rooms";
+  el.textContent = `x=${mapHover.x} y=${mapHover.y} · ${where}`;
+  el.classList.toggle("warn", !mapHover.inBounds);
+}
+
+function updateTargetUi() {
+  if (mapMode === "room") updateRoomUi();
+  else updatePointUi();
+}
+
+function updatePointUi() {
+  $("map-target-key").textContent = "target";
+  $("map-distance-key").textContent = "distance";
+  $("map-room-key").textContent = "room";
+
+  const hasTarget = !!mapTarget;
+  const room = targetRoom();
+  const distance = targetDistanceMm();
+
+  $("map-target-xy").textContent = hasTarget ? `x=${mapTarget.x}, y=${mapTarget.y}` : "click the map to select";
+  $("map-target-dist").textContent = distance == null ? "—" : `${(distance / 1000).toFixed(2)} m`;
+  $("map-target-room").textContent = !hasTarget
+    ? "—"
+    : room
+      ? `inside ${room.name || `room ${room.room_id}`}`
+      : "outside every room";
+  $("map-target-room").classList.toggle("warn", hasTarget && !room);
+  $("map-target-dist").classList.remove("warn");
+
+  const bar = $("map-confirm");
+  if (!hasTarget) {
+    bar.hidden = true;
+    return;
+  }
+  const dryRun = $("map-dry-run").checked;
+  const payload = mapPointPayload(mapTarget.x, mapTarget.y);
+  bar.hidden = false;
+  bar.classList.toggle("dry", dryRun);
+  $("map-confirm-title").textContent = dryRun ? "Dry run target" : "Confirm target";
+  $("map-confirm-value").textContent = `mapPoint x=${mapTarget.x}, y=${mapTarget.y}`;
+  $("map-confirm-payload").textContent = `clean_V2 ${JSON.stringify(payload)}`;
+  $("map-confirm-warn").hidden = !!room;
+  $("map-confirm-warn").textContent = room
+    ? ""
+    : "Warning: this point is outside every room polygon — the robot may not be able to reach it.";
+  $("map-confirm-ro").hidden = isDriver;
+  const inBounds = !!mapScene && pointInBounds(mapScene.bounds, mapTarget.x, mapTarget.y);
+  $("btn-map-confirm").disabled = !isDriver || !inBounds || !lastState?.position;
+  $("btn-map-confirm").textContent = dryRun ? "Confirm — dry run (print only)" : "Confirm — send robot";
+}
+
+function updateRoomUi() {
+  const rooms = selectedRoomEntries();
+  $("map-target-key").textContent = rooms.length > 1 ? "rooms" : "room";
+  $("map-room-key").textContent = "work mode";
+
+  const roomIds = rooms.map(roomIdOf);
+  const count = roomCount();
+  const workMode = currentWorkMode();
+  const valid = rooms.length > 0 && roomIds.every((id) => id != null) && count != null;
+
+  $("map-distance-key").textContent = rooms.length > 1 ? "count each" : "count";
+  $("map-target-xy").textContent = !rooms.length
+    ? "tap a room to select"
+    : rooms.length === 1
+      ? `${roomLabel(rooms[0])} (room ${roomIds[0]})`
+      : `${rooms.length} rooms: ${roomSelectionList(rooms)}`;
+  $("map-target-dist").textContent = !rooms.length ? "—" : count == null ? "invalid" : String(count);
+  $("map-target-room").textContent = !rooms.length ? "—" : workMode ?? "unknown";
+  $("map-target-dist").classList.toggle("warn", rooms.length > 0 && count == null);
+  $("map-target-room").classList.toggle("warn", rooms.length > 0 && !workMode);
+
+  const bar = $("map-confirm");
+  if (!rooms.length) {
+    bar.hidden = true;
+    return;
+  }
+  const dryRun = $("map-dry-run").checked;
+  const value = valid ? roomCleanValue(count, roomIds) : null;
+  const payload = valid ? roomCleanPayload(count, roomIds) : null;
+  const line = roomSelectionLine(rooms, count, workMode);
+
+  bar.hidden = false;
+  bar.classList.toggle("dry", dryRun);
+  $("map-confirm-title").textContent = dryRun
+    ? "Dry run room clean"
+    : rooms.length > 1
+      ? `Confirm room clean (${rooms.length} rooms)`
+      : "Confirm room clean";
+  $("map-confirm-value").textContent = line;
+  $("map-confirm-payload").textContent = valid
+    ? `freeClean "${value}"\nclean_V2 ${JSON.stringify(payload)}`
+    : "—";
+
+  const warns = [];
+  if (!workMode) {
+    warns.push("The robot has not reported its work mode. It applies its current mode; check the State panel before cleaning.");
+  }
+  if (roomIds.some((id) => id == null)) {
+    warns.push("A selected room polygon has no numeric room id — not selectable.");
+  }
+  if (count == null) warns.push("Count must be a whole number from 1 to 5.");
+  if (lastState?.driving != null) {
+    warns.push("A manual pulse or turn is still running — wait for it to finish before cleaning rooms.");
+  }
+  const picker = $("mode-select")?.value;
+  if (workMode && picker && picker !== workMode) {
+    warns.push(
+      `The mode picker is set to "${picker}", but the robot's current work mode is ` +
+      `"${workMode}". Click Apply in Spot cleaning first if you want "${picker}".`,
+    );
+  }
+  if (!lastState?.connected) warns.push("Not connected — nothing can be sent.");
+  $("map-confirm-warn").hidden = !warns.length;
+  $("map-confirm-warn").textContent = warns.join(" ");
+
+  $("map-confirm-ro").hidden = isDriver;
+  $("btn-map-confirm").disabled =
+    !isDriver || !lastState?.connected || lastState?.driving != null || !valid;
+  $("btn-map-confirm").textContent = dryRun
+    ? "Confirm — dry run (print only)"
+    : rooms.length > 1
+      ? `Confirm — clean ${rooms.length} rooms`
+      : "Confirm — clean room";
+}
+
+function clearSelection(notice = "") {
+  const hadSelection = !!mapTarget || roomTargets.length > 0;
+  mapTarget = null;
+  roomTargets = [];
+  updateTargetUi();
+  scheduleMapDraw();
+  if (hadSelection && notice) showBanner(notice, "info");
+}
+
+function onMapPointerMove(event) {
+  const geometry = canvasGeometry();
+  if (!geometry) {
+    mapHover = null;
+    updateHoverUi();
+    return;
+  }
+  const point = mapPointAtEvent(event, geometry);
+  mapHover = { ...point, inBounds: pointInBounds(mapScene.bounds, point.x, point.y) };
+  updateHoverUi();
+  scheduleMapDraw();
+}
+
+function onMapPointerLeave() {
+  mapHover = null;
+  updateHoverUi();
+  scheduleMapDraw();
+}
+
+function toggleRoomAtPoint(point) {
+  if (!pointInBounds(mapScene.bounds, point.x, point.y)) {
+    clearSelection();
+    showBanner(`x=${point.x}, y=${point.y} is outside the floorplan bounds — no room here.`, "err");
+    return;
+  }
+  const room = roomAtPoint(mapScene, point.x, point.y);
+  if (!room) {
+    clearSelection();
+    showBanner(`No room here — x=${point.x}, y=${point.y} is outside every room polygon.`, "warn");
+    return;
+  }
+  const roomId = roomIdOf(room);
+  if (roomId == null) {
+    showBanner("This room polygon has no numeric room id — not selectable.", "err");
+    return;
+  }
+  mapTarget = null; // Room mode never draws the point marker/line
+  const selectedIndex = roomTargets.findIndex((entry) => roomIdOf(entry) === roomId);
+  if (selectedIndex >= 0) roomTargets.splice(selectedIndex, 1);
+  else roomTargets.push(room);
+  updateTargetUi();
+  scheduleMapDraw();
+}
+
+function onMapClick(event) {
+  if (!mapScene || !lastState?.connected) return;
+  const geometry = canvasGeometry();
+  if (!geometry) return;
+  const point = mapPointAtEvent(event, geometry);
+  if (mapMode === "room") {
+    toggleRoomAtPoint(point);
+    return;
+  }
+  if (!pointInBounds(mapScene.bounds, point.x, point.y)) {
+    clearSelection();
+    showBanner(`x=${point.x}, y=${point.y} is outside the floorplan bounds — not selectable.`, "err");
+    return;
+  }
+  if (!lastState?.position) {
+    showBanner("No robot position yet — cannot select a target.", "err");
+    return;
+  }
+  roomTargets = [];
+  mapTarget = { x: point.x, y: point.y };
+  updateTargetUi();
+  scheduleMapDraw();
+}
+
+function confirmTarget() {
+  if (!mapTarget) return;
+  const { x, y } = mapTarget;
+  const line = `mapPoint x=${x}, y=${y}`;
+  const payload = mapPointPayload(x, y);
+
+  if ($("map-dry-run").checked) {
+    const message =
+      `DRY RUN — would send ${line} (clean_V2 ${JSON.stringify(payload)}). The robot was NOT commanded.`;
+    console.info("[mapPoint dry run] " + line, JSON.stringify(payload));
+    showBanner(message, "warn");
+    return; // keep the target selected so dry-run can be switched off and sent for real
+  }
+  if (!isDriver) {
+    showBanner("Read-only view — take control first.", "err");
+    return;
+  }
+  if (!mapScene || !pointInBounds(mapScene.bounds, x, y) || !lastState?.position) {
+    showBanner("Target is no longer valid — not sent.", "err");
+    clearSelection();
+    return;
+  }
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    showBanner("not connected — nothing was sent", "err");
+    return;
+  }
+  send({ type: "goto", x, y });
+  console.info("[mapPoint sent] " + line, JSON.stringify(payload));
+  showBanner(`Sent ${line} (value "${x},${y}") — the robot should move there.`, "info");
+  clearSelection();
+}
+
+function confirmRoom() {
+  const rooms = selectedRoomEntries();
+  if (!rooms.length) return;
+  const roomIds = rooms.map(roomIdOf);
+  const count = roomCount();
+  const workMode = currentWorkMode();
+  if (roomIds.some((id) => id == null)) {
+    showBanner("A selected room polygon has no numeric room id — nothing was sent.", "err");
+    return;
+  }
+  if (count == null) {
+    showBanner("Count must be a whole number from 1 to 5 — nothing was sent.", "err");
+    return;
+  }
+  const value = roomCleanValue(count, roomIds);
+  const payload = roomCleanPayload(count, roomIds);
+  const line = roomSelectionLine(rooms, count, workMode);
+
+  if ($("map-dry-run").checked) {
+    const message =
+      `DRY RUN — would send ${line}: freeClean "${value}" ` +
+      `(clean_V2 ${JSON.stringify(payload)}). The robot was NOT commanded.`;
+    console.info(`[freeClean dry run] ${line}: freeClean "${value}"`, JSON.stringify(payload));
+    showBanner(message, "warn");
+    return; // keep the rooms selected so dry-run can be switched off and sent for real
+  }
+  if (!isDriver) {
+    showBanner("Read-only view — take control first.", "err");
+    return;
+  }
+  if (lastState?.driving != null) {
+    showBanner("A manual pulse or turn is still running — wait for it to finish. Nothing was sent.", "err");
+    return;
+  }
+  if (!mapScene || !lastState?.connected) {
+    showBanner("Not connected — nothing was sent.", "err");
+    clearSelection();
+    return;
+  }
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
+    showBanner("not connected — nothing was sent", "err");
+    return;
+  }
+  send({ type: "rooms", rooms: roomIds, count });
+  console.info(`[freeClean sent] ${line}: freeClean "${value}"`, JSON.stringify(payload));
+  showBanner(`Sent ${line} — freeClean "${value}" (clean_V2 ${JSON.stringify(payload)}).`, "info");
+  clearSelection();
+}
+
+function confirmSelection() {
+  if (mapMode === "room") confirmRoom();
+  else confirmTarget();
+}
+
+function drawStation(view) {
+  const station = lastState?.station;
+  if (!station || !Number.isFinite(station.x) || !Number.isFinite(station.y)) return;
+  const [sx, sy] = projectPoint(view, station.x, station.y);
+  mapCtx.save();
+  mapCtx.strokeStyle = "#8bb9e8";
+  mapCtx.fillStyle = "rgba(12,17,22,.82)";
+  mapCtx.lineWidth = 2;
+
+  // A small house: roof and base, with a door/charging slot.
+  mapCtx.beginPath();
+  mapCtx.moveTo(sx - 10, sy - 2);
+  mapCtx.lineTo(sx, sy - 11);
+  mapCtx.lineTo(sx + 10, sy - 2);
+  mapCtx.stroke();
+  mapCtx.beginPath();
+  mapCtx.rect(sx - 7.5, sy - 2, 15, 11);
+  mapCtx.fill();
+  mapCtx.stroke();
+  mapCtx.lineWidth = 1.5;
+  mapCtx.beginPath();
+  mapCtx.moveTo(sx - 3, sy + 9);
+  mapCtx.lineTo(sx - 3, sy + 3);
+  mapCtx.lineTo(sx + 3, sy + 3);
+  mapCtx.lineTo(sx + 3, sy + 9);
+  mapCtx.stroke();
+
+  const label = "station";
+  mapCtx.font = "600 11px system-ui, -apple-system, sans-serif";
+  mapCtx.textAlign = "center";
+  mapCtx.textBaseline = "middle";
+  const labelWidth = mapCtx.measureText(label).width;
+  const labelY = Math.max(12, sy - 24);
+  mapCtx.fillStyle = "rgba(12,17,22,.82)";
+  mapCtx.fillRect(sx - labelWidth / 2 - 5, labelY - 8, labelWidth + 10, 16);
+  mapCtx.fillStyle = "#8bb9e8";
+  mapCtx.fillText(label, sx, labelY);
+  mapCtx.restore();
+}
+
+function drawTargetLine(view) {
+  const position = lastState?.position;
+  if (!mapTarget || !position) return;
+  const [sx, sy] = projectPoint(view, position.x, position.y);
+  const [tx, ty] = projectPoint(view, mapTarget.x, mapTarget.y);
+  mapCtx.save();
+  mapCtx.setLineDash([6, 5]);
+  mapCtx.lineWidth = 1.5;
+  mapCtx.strokeStyle = "rgba(232,184,74,.85)";
+  mapCtx.beginPath();
+  mapCtx.moveTo(sx, sy);
+  mapCtx.lineTo(tx, ty);
+  mapCtx.stroke();
+  mapCtx.restore();
+}
+
+function drawTargetMarker(view, width) {
+  if (!mapTarget) return;
+  const [tx, ty] = projectPoint(view, mapTarget.x, mapTarget.y);
+  mapCtx.save();
+  mapCtx.strokeStyle = "#e8b84a";
+  mapCtx.lineWidth = 2;
+  mapCtx.beginPath();
+  mapCtx.arc(tx, ty, 9, 0, Math.PI * 2);
+  mapCtx.stroke();
+  mapCtx.beginPath();
+  mapCtx.moveTo(tx - 14, ty); mapCtx.lineTo(tx - 4, ty);
+  mapCtx.moveTo(tx + 4, ty); mapCtx.lineTo(tx + 14, ty);
+  mapCtx.moveTo(tx, ty - 14); mapCtx.lineTo(tx, ty - 4);
+  mapCtx.moveTo(tx, ty + 4); mapCtx.lineTo(tx, ty + 14);
+  mapCtx.stroke();
+
+  const label = `target ${mapTarget.x}, ${mapTarget.y}`;
+  mapCtx.font = "600 11px system-ui, -apple-system, sans-serif";
+  mapCtx.textAlign = "center";
+  mapCtx.textBaseline = "middle";
+  const labelWidth = mapCtx.measureText(label).width;
+  const labelX = Math.min(Math.max(tx, labelWidth / 2 + 6), width - labelWidth / 2 - 6);
+  const labelY = Math.max(12, ty - 26);
+  mapCtx.fillStyle = "rgba(12,17,22,.85)";
+  mapCtx.fillRect(labelX - labelWidth / 2 - 5, labelY - 8, labelWidth + 10, 16);
+  mapCtx.fillStyle = "#e8b84a";
+  mapCtx.fillText(label, labelX, labelY);
+  mapCtx.restore();
+}
+
+function sameRoom(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aId = roomIdOf(a);
+  const bId = roomIdOf(b);
+  return aId != null && aId === bId;
+}
+
+function hoveredRoomEntry() {
+  if (mapMode !== "room" || !mapHover?.inBounds || !mapScene) return null;
+  return roomAtPoint(mapScene, mapHover.x, mapHover.y);
+}
+
+function drawHoverCrosshair() {
+  if (mapMode === "room" || !mapHover) return; // the room highlight is the hover cue
+  const { screenX, screenY, inBounds } = mapHover;
+  mapCtx.save();
+  mapCtx.strokeStyle = inBounds ? "rgba(215,224,232,.55)" : "rgba(229,80,63,.9)";
+  mapCtx.lineWidth = 1;
+  mapCtx.beginPath();
+  mapCtx.moveTo(screenX - 9, screenY); mapCtx.lineTo(screenX + 9, screenY);
+  mapCtx.moveTo(screenX, screenY - 9); mapCtx.lineTo(screenX, screenY + 9);
+  mapCtx.stroke();
+  mapCtx.beginPath();
+  mapCtx.arc(screenX, screenY, 3, 0, Math.PI * 2);
+  mapCtx.stroke();
+  mapCtx.restore();
+}
+
+function splitOutline(entry) {
+  const breaks = new Set(entry.break_at ?? []);
+  const paths = [];
+  let current = [];
+  entry.points.forEach((point, index) => {
+    if (breaks.has(index) && current.length) {
+      paths.push(current);
+      current = [];
+    }
+    current.push(point);
+  });
+  if (current.length) paths.push(current);
+  return paths;
+}
+
+function tracePath(view, points, close) {
+  points.forEach(([x, y], index) => {
+    const [sx, sy] = projectPoint(view, x, y);
+    if (index === 0) mapCtx.moveTo(sx, sy);
+    else mapCtx.lineTo(sx, sy);
+  });
+  if (close) mapCtx.closePath();
+}
+
+function drawMap() {
+  const rect = mapCanvas.getBoundingClientRect();
+  if (!mapCtx || !rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+  const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+  if (mapCanvas.width !== pixelWidth || mapCanvas.height !== pixelHeight) {
+    mapCanvas.width = pixelWidth;
+    mapCanvas.height = pixelHeight;
+  }
+  mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  mapCtx.clearRect(0, 0, rect.width, rect.height);
+
+  mapCtx.strokeStyle = "rgba(255,255,255,.025)";
+  mapCtx.lineWidth = 1;
+  for (let x = 0; x < rect.width; x += 48) {
+    mapCtx.beginPath();
+    mapCtx.moveTo(x, 0);
+    mapCtx.lineTo(x, rect.height);
+    mapCtx.stroke();
+  }
+  for (let y = 0; y < rect.height; y += 48) {
+    mapCtx.beginPath();
+    mapCtx.moveTo(0, y);
+    mapCtx.lineTo(rect.width, y);
+    mapCtx.stroke();
+  }
+  if (!mapScene) return;
+
+  const view = fitMap(mapScene, rect.width, rect.height);
+  if (!view) return;
+
+  // Obstacles/block lines first, then the room fill, then the outline.
+  if (mapScene.layers?.blockline?.length) {
+    mapCtx.strokeStyle = "rgba(232,134,60,.38)";
+    mapCtx.lineWidth = 1;
+    mapCtx.setLineDash([4, 4]);
+    mapScene.layers.blockline.forEach((entry) => {
+      mapCtx.beginPath();
+      tracePath(view, entry.points ?? [], true);
+      mapCtx.stroke();
+    });
+    mapCtx.setLineDash([]);
+  }
+
+  const hoveredRoom = hoveredRoomEntry();
+  const selectedRooms = mapMode === "room" ? roomTargets : [];
+  (mapScene.layers?.room ?? []).forEach((entry, index) => {
+    const selected = selectedRooms.some((room) => sameRoom(entry, room));
+    const hovered = sameRoom(entry, hoveredRoom);
+    mapCtx.beginPath();
+    tracePath(view, entry.points ?? [], true);
+    mapCtx.fillStyle = selected
+      ? "rgba(53,208,186,.38)"
+      : hovered
+        ? "rgba(53,208,186,.23)"
+        : ROOM_FILLS[index % ROOM_FILLS.length];
+    mapCtx.fill();
+    mapCtx.strokeStyle = selected
+      ? "#35d0ba"
+      : hovered
+        ? "rgba(53,208,186,.95)"
+        : "rgba(53,208,186,.55)";
+    mapCtx.lineWidth = selected ? 2.5 : hovered ? 1.75 : 1.25;
+    mapCtx.stroke();
+  });
+
+  mapCtx.strokeStyle = "#4a6275";
+  mapCtx.lineWidth = 2;
+  mapCtx.lineJoin = "round";
+  mapCtx.lineCap = "round";
+  (mapScene.layers?.outline ?? []).forEach((entry) => {
+    for (const path of splitOutline(entry)) {
+      if (path.length < 2) continue;
+      mapCtx.beginPath();
+      tracePath(view, path, false);
+      mapCtx.stroke();
+    }
+  });
+
+  drawStation(view);
+  if (mapMode === "point") drawTargetLine(view);
+
+  mapCtx.font = "600 11px system-ui, -apple-system, sans-serif";
+  mapCtx.textAlign = "center";
+  mapCtx.textBaseline = "middle";
+  for (const room of mapScene.rooms ?? []) {
+    if (!Number.isFinite(room.center_x_mm) || !Number.isFinite(room.center_y_mm)) continue;
+    const [sx, sy] = projectPoint(view, room.center_x_mm, room.center_y_mm);
+    if (sx < 0 || sy < 0 || sx > rect.width || sy > rect.height) continue;
+    const label = room.name || `Room ${room.id}`;
+    const labelY = sy - 14;
+    const labelWidth = mapCtx.measureText(label).width;
+    mapCtx.fillStyle = "rgba(12,17,22,.72)";
+    mapCtx.fillRect(sx - labelWidth / 2 - 4, labelY - 8, labelWidth + 8, 16);
+    mapCtx.fillStyle = "#a9bccb";
+    mapCtx.fillText(label, sx, labelY);
+  }
+
+  const position = lastState?.position;
+  if (position) {
+    const [sx, sy] = projectPoint(view, position.x, position.y);
+    const radians = (Number(position.a) || 0) * Math.PI / 180;
+    const [ex, ey] = projectPoint(
+      view,
+      position.x + 700 * Math.cos(radians),
+      position.y + 700 * Math.sin(radians),
+    );
+    mapCtx.strokeStyle = "#35d0ba";
+    mapCtx.lineWidth = 3;
+    mapCtx.beginPath();
+    mapCtx.moveTo(sx, sy);
+    mapCtx.lineTo(ex, ey);
+    mapCtx.stroke();
+    mapCtx.beginPath();
+    mapCtx.arc(sx, sy, 8, 0, Math.PI * 2);
+    mapCtx.fillStyle = "#35d0ba";
+    mapCtx.fill();
+    mapCtx.strokeStyle = "#0f1419";
+    mapCtx.lineWidth = 2;
+    mapCtx.stroke();
+  }
+
+  if (mapMode === "point") drawTargetMarker(view, rect.width);
+  drawHoverCrosshair();
+
+  // Scale bar: largest 1/2/5/10/20 m bar that fits in 25% of the canvas.
+  let metres = 1;
+  for (const candidate of [1, 2, 5, 10, 20]) {
+    if (candidate * 1000 * view.scale <= rect.width * 0.25) metres = candidate;
+  }
+  const bar = metres * 1000 * view.scale;
+  const left = 16;
+  const bottom = rect.height - 16;
+  mapCtx.strokeStyle = "#7d8f9e";
+  mapCtx.lineWidth = 1.5;
+  mapCtx.beginPath();
+  mapCtx.moveTo(left, bottom);
+  mapCtx.lineTo(left + bar, bottom);
+  mapCtx.moveTo(left, bottom - 4);
+  mapCtx.lineTo(left, bottom + 4);
+  mapCtx.moveTo(left + bar, bottom - 4);
+  mapCtx.lineTo(left + bar, bottom + 4);
+  mapCtx.stroke();
+  mapCtx.fillStyle = "#7d8f9e";
+  mapCtx.font = "11px ui-monospace, monospace";
+  mapCtx.textAlign = "left";
+  mapCtx.textBaseline = "bottom";
+  mapCtx.fillText(`${metres} m`, left, bottom - 6);
+}
+
+if ("ResizeObserver" in window) {
+  new ResizeObserver(scheduleMapDraw).observe($("map-wrap"));
+} else {
+  window.addEventListener("resize", scheduleMapDraw);
+}
+$("btn-map-reload").onclick = () => loadMap(true);
+$("btn-charge").onclick = () => {
+  if (!isDriver) return showBanner("Take control first (read-only view).", "err");
+  if (!lastState?.connected) return showBanner("not connected", "err");
+  const station = lastState?.station;
+  if (mapTarget || roomTargets.length) clearSelection(); // returning must not leave rooms pending
+  send({ type: "charge" });
+  const where = station
+    ? ` — station x=${Math.round(station.x)}, y=${Math.round(station.y)}`
+    : "";
+  showBanner(`Return-to-station command sent (charge {"act":"go"})${where}.`, "info");
+};
+document.querySelectorAll("[data-map-mode]").forEach((button) => {
+  button.onclick = () => setMapMode(button.dataset.mapMode);
+});
+mapCanvas.addEventListener("pointermove", onMapPointerMove);
+mapCanvas.addEventListener("pointerleave", onMapPointerLeave);
+mapCanvas.addEventListener("pointercancel", onMapPointerLeave);
+mapCanvas.addEventListener("click", onMapClick);
+$("map-dry-run").addEventListener("change", updateTargetUi);
+$("btn-map-confirm").onclick = confirmSelection;
+$("btn-map-cancel").onclick = () =>
+  clearSelection(mapMode === "room" ? "Room selection cleared." : "Target cleared.");
+$("btn-map-claim").onclick = () => {
+  send({ type: "claim" });
+  showBanner("Requesting drive control…", "info");
+};
+// The count and mode picker live in Spot cleaning; keep the room preview honest when they
+// change. Changing the picker does NOT change the robot's mode until Apply is pressed.
+$("rooms-count").addEventListener("input", updateTargetUi);
+$("rooms-count").addEventListener("change", updateTargetUi);
+$("mode-select").addEventListener("change", updateTargetUi);
 
 // ---------------------------------------------------------------------------------
 // edge-triggered driving
@@ -237,6 +1150,10 @@ function syncTurnLabels() {
 window.addEventListener("keydown", (e) => {
   if (e.target.matches("input, select, textarea")) return;
   const key = e.key.toLowerCase();
+  if (key === "escape" && (mapTarget || roomTargets.length)) {
+    clearSelection(mapMode === "room" ? "Room selection cleared." : "Target cleared.");
+    return;
+  }
   if (key === " ") {
     e.preventDefault();
     send({ type: "stop" });
@@ -257,6 +1174,7 @@ window.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------------------------
 $("btn-connect").onclick = connect;
 $("btn-disconnect").onclick = () => {
+  clearSelection(); // a disconnected gateway must not leave a room/point armed
   fetch("/api/disconnect", { method: "POST" }).catch(() => {});
 };
 $("btn-panic").onclick = () => {
@@ -303,6 +1221,10 @@ $("btn-raw").onclick = () => {
 };
 
 syncTurnLabels();
+updateMapModeUi();
+updateHoverUi();
+updateTargetUi();
+updateChargeButton();
 
 // if the server already has a session, adopt it
 (async () => {

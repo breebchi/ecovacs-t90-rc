@@ -1,7 +1,7 @@
 # ecovacs-t90-rc
 
-Drive an Ecovacs DEEBOT from a browser: step it around, send it to a point, or clean a named
-room — without the vendor app, using the same cloud API the app uses.
+Drive an Ecovacs DEEBOT from a browser: step it around, send it to a point, or clean named
+rooms — without the vendor app, using the same cloud API the app uses.
 
 Built and verified against a **DEEBOT T90 PRO OMNI** (`class twunby`, firmware 1.103.0).
 The T90 family speaks a newer dialect than the well-known Ecovacs libraries assume, and this
@@ -22,8 +22,12 @@ robot allows, and the browser talks to it over a WebSocket.
 | Feature | What it actually sends |
 |---|---|
 | **Step the robot** | `move` with `act` = `forward` / `backward` / `turnLeft` / `turnRight` / `stop` |
-| **Go to a point** | `clean_V2` with `content.type = mapPoint`, `value = "<x>,<y>"` |
-| **Clean rooms** | `clean_V2` with `content.type = freeClean`, `value = "1,3;1,7"` |
+| **View the floorplan** | `getMapInfo_V2` vectors + `getMapSet_V2` rooms, served by `GET /api/map`; live pose from the state stream |
+| **Click the map to go** | select a point, confirm the exact `mapPoint x,y`, then `clean_V2` with `content.type = mapPoint`; dry-run prints it instead |
+| **Tap rooms to clean** | Room mode: tap one or more room polygons (tap again to remove), confirm their names/ids, per-room count and the robot's actual work mode; sends WS `{"type":"rooms","rooms":[id,...],"count":n}`, which becomes `clean_V2` `freeClean` with a `<count>,<id>` pair per room; dry-run prints it instead |
+| **Go to a point (manual)** | `clean_V2` with `content.type = mapPoint`, `value = "<x>,<y>"` |
+| **Return to station** | `charge` with `{"act":"go"}` — the charging-station pose comes from `chargePos` in `getPos` |
+| **Clean rooms (manual)** | `clean_V2` with `content.type = freeClean`, `value = "1,3;1,7"` — one-click escape hatch, no tap confirmation |
 | **Vacuum only / mop only / both** | `setWorkMode` |
 | **Start a full clean** | `clean_V2` with `content.type = auto` |
 | **Anything else** | a raw RCP box — any command the app can send, you can send |
@@ -52,6 +56,8 @@ that matters:
 
 - **one driver at a time** — a second browser tab is read-only until it takes control; two
   tabs sending `forward` and `stop` fight each other;
+- **return-to-station is a deliberate button**, not a side effect — it is disabled in a
+  read-only tab and when the robot is already at the station;
 - **closing the tab cancels a running pulse sequence** and sends `stop`;
 - **`stop` is never throttled**;
 - **watchdog** stops anything that is continuously moving if input goes quiet;
@@ -152,6 +158,84 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 ## Using it
 
+### The map
+
+The top panel draws the floorplan as soon as the gateway connects. It is **vector data in
+millimetres**, not a bitmap: the outline and room polygons come from `getMapInfo_V2`, the
+names/centres from `getMapSet_V2`, and the robot marker/heading updates from the state stream.
+The viewport transform is a simple fit + y-flip (the map `angle` is applied too); no pixel
+calibration is involved.
+
+The gateway serves the scene at `GET /api/map` and caches it under `.cache/maps/` (gitignored)
+keyed by `mid` + `backupId` + `mts`. **Reload map** forces a fresh read from the robot. If the
+map cannot be loaded, the panel says why and retries in the background.
+
+**Point mode / click-to-go (M3).** Hovering the canvas previews the candidate coordinate
+and a crosshair; a click only **selects**. The target is rounded to whole millimetres, drawn with a marker and
+a dashed line from the current pose, and the readout shows `x`, `y`, the distance in metres
+and the room it falls in. Nothing is sent yet. The confirmation bar shows the exact
+`mapPoint x=<x>, y=<y>` value and the `clean_V2` payload; only **Confirm — send robot**
+sends it. **Cancel** or <kbd>Esc</kbd> clears the target.
+
+- **Dry run** is a visible, default-off toggle. Confirming with it on prints the exact
+  coordinate and payload to the banner and the browser console, says the robot was **not**
+  commanded, and keeps the target selected so it can be sent for real after switching dry-run
+  off. The confirmation step cannot be skipped.
+- Points outside the floorplan bounds are rejected. Points inside the bounds but outside every
+  room polygon are selectable with an orange warning (hallways can be outside the room set),
+  and sending is not blocked.
+- A read-only tab can still hover and select, but **Confirm** is disabled with
+  "take control first"; **Take control** claims the drive lease.
+- A pending target is cleared on map reload, map-id change, disconnect, Cancel or Escape.
+- The manual **Go to point** fields in Spot cleaning are still the exact-coordinate escape
+  hatch and send on one click; they do not go through this confirmation flow.
+
+**Room mode (M4).** A **Point / Room** toggle sits in the map header; **Point** is the
+default, so the M3 flow above is unchanged. Switching modes clears a pending target or room
+selection, and an ordinary map click can only do one thing.
+
+- In Room mode the polygon under the pointer is highlighted and the pointer readout shows
+  the room name and `room_id`. A tap only **toggles** selection: tapping a new room adds it,
+  tapping a selected room removes it. If a tap lands outside every room the whole selection
+  clears and the banner says "no room here". Overlapping polygons resolve to the smallest
+  absolute area (ties keep scene order), and boundary points count as inside, so a shared
+  wall also has a deterministic answer. Selected rooms are shown and sent in ascending
+  `room_id` order.
+- The confirmation bar lists every selected room, the per-room count and the robot's
+  **actual** `state.work_mode`, followed by the exact `freeClean` value and `clean_V2` body.
+  For example, two rooms at count 1 preview
+  `Clean 2 rooms: Living room (room 1), Kitchen (room 2) · count 1 each · work mode vacuum`,
+  `freeClean "1,1;1,2"` and
+  `clean_V2 {"act":"start","content":{"type":"freeClean","value":"1,1;1,2"}}`. Only
+  **Confirm — clean 2 rooms** sends. It sends the driver-gated WS message
+  `{"type":"rooms","rooms":[1,2],"count":1}`; the server builds the `freeClean` payload with
+  one `<count>,<id>` pair per room. The UI does not use `POST /api/rooms`, and no new endpoint
+  was added.
+- **Count** is the existing `#rooms-count` (1–5) in Spot cleaning — the same single control
+  the manual Rooms field uses. It applies to **each** selected room; the preview says
+  "count N each" and the payload repeats it. An out-of-range value is shown as invalid and
+  blocks the send; it is not silently clamped. **Work mode** is read from `state.work_mode`.
+  If it is unknown the bar says "unknown" and warns; changing the mode picker only adds an
+  "Apply first" warning, because the robot keeps its current mode until **Apply** is pressed.
+- **Dry run** applies here too: confirming prints the exact `freeClean` value and `clean_V2`
+  body to the banner and console, says the robot was **not** commanded, and keeps the
+  selection intact.
+- A read-only tab can switch modes, hover and select one or more rooms, but its clean button
+  is disabled with "take control first" and **Take control** claims the lease.
+- A pending room selection is cleared on map reload, map-id change, disconnect, mode switch,
+  Cancel, Escape and **Return to station**. The room confirm is disabled while a manual
+  pulse/turn is running, and the hub stops that sequence before sending `freeClean`.
+- The manual **Rooms** field remains a one-click escape hatch for comma-separated ids; it
+  does not use the tap confirmation flow.
+
+**Station.** The blue house on the map is the charging station. Its pose comes from
+`chargePos` in `getPos` (the robot pose is `deebotPos`); the gateway exposes it as
+`state.station` and the marker follows it live. **Return to station** in the map header sends
+`charge {"act":"go"}`. It is disabled in read-only tabs and once the robot is within 75 mm of
+the station, and it clears any pending click-to-go target or room selection before sending.
+The command is the one listed by `deebot-client`'s T90 profile; this repository verified it
+against the simulator, not by driving the real robot.
+
 ### The pad
 
 | Control | Sends | Keyboard |
@@ -175,7 +259,9 @@ calibrate what a pulse is worth in your flat.
   **Current** to seed the fields with where the robot is now. `⟨x,y⟩` is sent as `mapPoint`.
 - **Rooms** — comma-separated room ids; the State panel lists the ids the map reports
   (e.g. Bathroom 2, Kitchen 4, Hall 6, Salon 11). The value sent is
-  `"<count>,<room>[;<count>,<room>]"`.
+  `"<count>,<room>[;<count>,<room>]"`, with the count applying to each room. This is a
+  one-click escape hatch and does not use the map's tap confirmation. Its `#rooms-count`
+  control is the same one Room mode uses for multi-room selection.
 - **Start auto clean** — a normal full clean.
 
 ### Raw RCP
@@ -200,6 +286,7 @@ code with the gateway, so anything it measures applies directly to the UI.
 ```bash
 .venv/bin/python tools/probe.py devices                # class, model, profile support
 .venv/bin/python tools/probe.py dump                   # live battery/pose/map/rooms
+.venv/bin/python tools/probe.py mapdump --pose         # map replies + decoded JSON (read-only)
 .venv/bin/python tools/probe.py step forward --dry-run  # read the pose, send nothing
 .venv/bin/python tools/probe.py step forward --yes     # one pulse, sampled pose → distance
 .venv/bin/python tools/probe.py step turnLeft --yes    # degrees per turn command
@@ -215,6 +302,12 @@ the implied metres under both mm and cm assumptions, when the motion settled, an
 pose was *still changing* at the end — which is what distinguishes a self-terminating pulse
 from a continuous drive. Anything that moves the robot requires `--yes`; `--dry-run` does only
 the read-only part.
+
+`mapdump` is read-only by construction and cannot move the robot. It discovers the active map,
+fetches all four V2 map RCPs, and writes raw plus decoded JSON to `docs/map-raw/` — which is
+**gitignored** because it is the flat's floor plan. The format and the two map answers are in
+[`docs/map-format.md`](docs/map-format.md). The decoder uses Python 3.14's stdlib
+`compression.zstd`; on 3.12/3.13 install the optional `zstandard` package.
 
 Write results into [`docs/findings.md`](docs/findings.md). That file is the part other T90
 owners will actually use.
@@ -284,15 +377,25 @@ joystick's command builder out of the APK — not for shipping a modded app.
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 23 unit tests
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 67 unit tests
 ./start.sh --simulate --port 8790 &                              # then:
-.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 17 end-to-end checks
+.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 39 end-to-end checks
 ```
 
-Unit tests cover the credential-file guarantees and the `login2`/risk-verify state machine.
-The end-to-end suite runs against the simulator and covers connecting, the drive lease, a
-pulse round trip, stop halting motion, a driver disconnect cancelling a sequence, read-only
-rejection, lease takeover and panic stop.
+Unit tests cover the credential-file guarantees, the `login2`/risk-verify state machine, the
+map-payload decoder, the gateway's map loader/disk cache (synthetic zstd payloads, so no real
+floor plan is committed), the simulator's room centres and multi-room `freeClean` parser,
+and the browser viewport transform. The transform tests run the same `web/viewport.js` the UI
+loads, through
+Node (`node --test tests/viewport.test.js`, also invoked by `tests/test_viewport.py`; skipped
+without Node 18+), and check the forward/inverse pair for map angles 0/90/180/270 plus
+point-in-bounds and room hit testing: gap/outside points, boundary-inclusive edges, and
+smallest-area resolution for overlapping polygons. The end-to-end suite runs against the
+simulator and covers connecting, the map endpoint, the drive lease, a pulse round trip, stop
+halting motion, a `mapPoint` round trip, a return-to-station round trip, single- and
+multi-room `freeClean` cleans (exact bodies with one pair per room, room-centre end pose,
+pulse interruption), a driver disconnect cancelling a sequence, read-only rejection, lease
+takeover and panic stop.
 
 ---
 
@@ -300,7 +403,10 @@ rejection, lease takeover and panic stop.
 
 - **next** — find out whether a rotation smaller than ~200° is reachable (a speed or duration
   field the app may send); a ~200° step is coarse for manual positioning.
-- **next** — a map view: render `getMapInfo_V2`/`getMapSet_V2`, click a point, send `mapPoint`.
+- **done** — map view M4 (room taps): Point/Room mode, multi-room tap selection with a
+  per-room count and the robot's actual work mode, dry-run/read-only, and an observable
+  simulator. M1–M4 results are in [`docs/map-view-plan.md`](docs/map-view-plan.md); the
+  measured map schema is in [`docs/map-format.md`](docs/map-format.md).
 - room presets ("mop under the table": room + mode + count).
 - battery guard for long pulse sequences.
 - webhook / Telegram / Home Assistant hooks.
@@ -336,11 +442,16 @@ server/main.py        FastAPI HTTP + WebSocket seam (the stable contract for a r
 server/auth.py        the 1013 workaround: v2 login2 + emailed risk verification
 server/env.py         tiny `.env` reader for local credentials (no dependencies)
 server/replies.py     unwraps the two reply envelopes Ecovacs uses
-web/                  dependency-free UI: pad, spot cleaning, raw RCP console
+server/mapdata.py     pure decoder for the V2 map payloads (zstd/LZMA, mm vectors)
+server/map_service.py fetch/decode/cache the floorplan scene for `/api/map`
+server/simmaps.py     synthetic two-room map used by `--simulate`
+web/                  dependency-free UI: map canvas, point/room modes, pad, spot cleaning, raw RCP
+web/viewport.js       forward/inverse map viewport transform (also unit-tested under Node)
 tools/login.py        one-time interactive login
-tools/probe.py        protocol probe: devices, dump, step, move, goto, rooms, raw, stop
+tools/probe.py        protocol probe: devices, dump, mapdump, step, move, goto, rooms, raw, stop
 tests/                unit tests + end-to-end suite
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
 docs/findings.md      measurements on real hardware, and how to take more
-docs/map-view-plan.md next feature: floorplan, click-to-go, room tapping
+docs/map-format.md    measured V2 map payload schema + the two map answers (M1)
+docs/map-view-plan.md milestones: M1 data, M2 map view, M3 click-to-go, M4 room taps
 ```

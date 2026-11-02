@@ -31,6 +31,7 @@ from aiohttp import ClientSession
 from deebot_client.api_client import ApiClient
 from deebot_client.authentication import Authenticator
 from deebot_client.commands.json.custom import CustomCommand
+from deebot_client.commands.json.map import GetCachedMapInfo, GetMapInfoV2, GetMapSetV2
 from deebot_client.device import Device
 from deebot_client.exceptions import DeviceVerificationRequiredError
 from deebot_client.events import (
@@ -39,19 +40,32 @@ from deebot_client.events import (
     PositionsEvent,
     RoomsEvent,
     StateEvent,
+    WorkMode,
     WorkModeEvent,
 )
 from deebot_client.hardware import get_static_device_info
 from deebot_client.models import DeviceInfo
 from deebot_client.mqtt_client import MqttClient, create_mqtt_config
+from deebot_client.rs.map import PositionType
 
+from . import simmaps
 from .acts import DRIVE_ACTS, move_payload, turn_act, turn_hold_ms
 from .auth import create_authenticator
+from .map_service import MapService
 from .replies import reply_code, reply_message
 
 _LOGGER = logging.getLogger("hub")
 
 FALLBACK_CLASS = "twunby"
+
+# The UI's mode picker uses these names; the wire and deebot-client use the IntEnum.
+# Exposing the string in state.work_mode keeps the confirmation honest and readable.
+WORK_MODE_NAMES = {
+    WorkMode.VACUUM: "vacuum",
+    WorkMode.MOP: "mop",
+    WorkMode.VACUUM_AND_MOP: "vacuumAndMop",
+    WorkMode.MOP_AFTER_VACUUM: "mopAfterVacuum",
+}
 
 
 # --------------------------------------------------------------------------------------
@@ -90,6 +104,10 @@ class Settings:
     turn_step_deg: float = field(
         default_factory=lambda: float(os.environ.get("ECOVACS_TURN_STEP_DEG", "45"))
     )
+    # Decoded floorplans are static per map revision; cache them locally, never in git.
+    map_cache_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("ECOVACS_MAP_CACHE_DIR", ".cache/maps"))
+    )
 
 
 def client_device_id(path: Path) -> str:
@@ -118,6 +136,7 @@ class Transport(Protocol):
     async def start(self) -> None: ...
     async def stop(self) -> None: ...
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]: ...
+    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]: ...
     def on(self, event_type: type, callback: Any) -> Any: ...
 
 
@@ -220,6 +239,26 @@ class CloudTransport:
             raise RuntimeError("transport not started")
         return await self._device.execute_command(CustomCommand(rcp, body))
 
+    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        """Map RCPs via the library's typed commands.
+
+        `CustomCommand` re-dispatches every reply through the message layer; for
+        `getMapSet_V2` that hits a stale V1-shaped handler and logs a spurious parse error.
+        The typed commands parse the real V2 shapes and emit the normal map/rooms events.
+        """
+        if self._device is None:
+            raise RuntimeError("transport not started")
+        args = body if isinstance(body, dict) else {}
+        if rcp == "getCachedMapInfo":
+            command = GetCachedMapInfo()
+        elif rcp == "getMapInfo_V2":
+            command = GetMapInfoV2(str(args.get("mid", "")))
+        elif rcp == "getMapSet_V2":
+            command = GetMapSetV2(str(args.get("mid", "")), str(args.get("type", "ar")))
+        else:
+            return await self.send(rcp, body)
+        return await self._device.execute_command(command)
+
     def on(self, event_type: type, callback: Any) -> Any:
         self._pending.append((event_type, callback))
         if self._device is None:
@@ -253,7 +292,8 @@ class SimulatedTransport:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._subs: dict[type, list[Any]] = {}
-        self._x, self._y, self._heading = 0.0, 0.0, 90.0
+        self._x, self._y = (float(value) for value in simmaps.SIM_START)
+        self._heading = 90.0
         self._moving: str | None = None
         self._moving_until = 0.0
         self._speed_mm_s = 300.0
@@ -273,6 +313,7 @@ class SimulatedTransport:
         self._task = asyncio.create_task(self._loop())
         await self._emit(BatteryEvent(88))
         await self._emit(StateEvent("idle"))
+        await self._emit(WorkModeEvent(WorkMode.VACUUM))
         await self._emit_positions()
 
     async def stop(self) -> None:
@@ -285,7 +326,6 @@ class SimulatedTransport:
 
     async def _emit_positions(self) -> None:
         from deebot_client.events import Position
-        from deebot_client.rs.map import PositionType
 
         await self._emit(
             PositionsEvent(
@@ -295,7 +335,13 @@ class SimulatedTransport:
                         x=int(self._x),
                         y=int(self._y),
                         a=int(self._heading),
-                    )
+                    ),
+                    Position(
+                        type=PositionType.CHARGER,
+                        x=int(simmaps.SIM_STATION[0]),
+                        y=int(simmaps.SIM_STATION[1]),
+                        a=0,
+                    ),
                 ]
             )
         )
@@ -333,6 +379,19 @@ class SimulatedTransport:
 
         return unsubscribe
 
+    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        await asyncio.sleep(0.03)
+        if rcp == "getCachedMapInfo":
+            return simmaps.cached_map_info_reply()
+        if rcp == "getMapInfo_V2":
+            return simmaps.map_info_reply()
+        if rcp == "getMapSet_V2":
+            set_type = str((body or {}).get("type", "ar")) if isinstance(body, dict) else "ar"
+            return simmaps.map_set_reply(set_type)
+        if rcp == "getMapTrace":
+            return simmaps.map_trace_reply()
+        return await self.send(rcp, body)
+
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
         await asyncio.sleep(0.18)  # pretend there is a cloud in the middle
         if rcp == "move" and isinstance(body, dict):
@@ -346,6 +405,15 @@ class SimulatedTransport:
                     self._moving_until = time.monotonic() + self._pulse_s
                     await self._emit(StateEvent("cleaning"))
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
+        if rcp == "charge" and isinstance(body, dict) and body.get("act") == "go":
+            # The simulator models a return as a teleport to the dock; the UI only needs the
+            # end pose, and a real robot docks by itself.
+            self._moving = None
+            self._x, self._y = (float(value) for value in simmaps.SIM_STATION)
+            self._heading = 0.0
+            await self._emit(StateEvent("idle"))
+            await self._emit_positions()
+            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp == "clean_V2" and isinstance(body, dict):
             content = body.get("content") or {}
             if content.get("type") == "mapPoint":
@@ -357,7 +425,35 @@ class SimulatedTransport:
                 await self._emit_positions()
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
             if content.get("type") == "freeClean":
+                # Observable, not an oracle: stop any pulse and jump to the first selected
+                # room's centre so the UI/smoke test can see which room was cleaned first.
+                # A real robot drives and cleans every polygon; do not model a cleaning path.
+                rooms = simmaps.parse_free_clean_rooms(str(content.get("value", "")))
+                if rooms:
+                    self._moving = None
+                    self._x, self._y = (
+                        float(value) for value in simmaps.SIM_ROOM_CENTRES[rooms[0]]
+                    )
+                    await self._emit(StateEvent("cleaning"))
+                    await self._emit_positions()
                 return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
+        if rcp == "setWorkMode" and isinstance(body, dict):
+            # Our hub sends {"workMode": name}; deebot-client's typed command uses {"mode": int}.
+            requested = body.get("workMode", body.get("mode"))
+            mode: WorkMode | None = None
+            if isinstance(requested, str):
+                mode = next(
+                    (value for value, name in WORK_MODE_NAMES.items() if name == requested),
+                    None,
+                )
+            elif isinstance(requested, int):
+                try:
+                    mode = WorkMode(requested)
+                except ValueError:
+                    pass
+            if mode is not None:
+                await self._emit(WorkModeEvent(mode))
+            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp in {"getPos", "getBattery", "getCachedMapInfo", "getWorkState", "getChargeState"}:
             return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
@@ -380,7 +476,9 @@ class RobotHub:
             "state": None,
             "work_mode": None,
             "position": None,
+            "station": None,
             "rooms": [],
+            "map": {"mid": None, "name": "", "angle_deg": 0, "loaded": False, "rooms": 0},
             "driving": None,
             "error": None,
             "limits": {
@@ -399,6 +497,7 @@ class RobotHub:
         self._pulses: asyncio.Task[Any] | None = None
         self._turn: asyncio.Task[Any] | None = None
         self._lock = asyncio.Lock()
+        self._map_service: MapService | None = None
 
     # -- lifecycle -----------------------------------------------------------------
     async def start(self) -> None:
@@ -411,8 +510,49 @@ class RobotHub:
         await self._transport.start()
         self._state["device"] = dict(self._transport.device_info)
         self._state["connected"] = True
+        self._map_service = MapService(self.settings.map_cache_dir, self._transport.send_map)
         self._watchdog = asyncio.create_task(self._watchdog_loop())
+        try:
+            await self.ensure_map()
+        except Exception as exc:  # noqa: BLE001 - a map must not block connecting
+            _LOGGER.warning("map load failed: %s", exc)
+            self._state["map"] = {
+                **self._state.get("map", {}),
+                "loaded": False,
+                "error": str(exc),
+            }
         _LOGGER.info("hub started (%s)", "simulated" if self._transport.simulated else "cloud")
+
+    async def ensure_map(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Load the floorplan if needed and publish its lightweight summary in state."""
+        if self._map_service is None:
+            raise RuntimeError("hub not started")
+        try:
+            scene = await self._map_service.ensure(refresh=refresh)
+        except Exception as exc:  # noqa: BLE001 - keep the failure available to /api/map
+            self._state["map"] = {
+                **self._state.get("map", {}),
+                "loaded": False,
+                "error": str(exc),
+            }
+            await self._broadcast()
+            raise
+        self._state["map"] = {
+            "mid": scene["mid"],
+            "name": scene["name"],
+            "angle_deg": scene["angle_deg"],
+            "loaded": True,
+            "rooms": len(scene["rooms"]),
+            "bounds": scene["bounds"],
+            "source": scene["source"],
+            "revision": scene["revision"],
+            "error": None,
+        }
+        # The map set carries the room ids even when the robot has not emitted RoomsEvent.
+        if scene["rooms"]:
+            self._state["rooms"] = [room["id"] for room in scene["rooms"]]
+        await self._broadcast()
+        return scene
 
     def _subscribe_events(self) -> None:
         assert self._transport is not None
@@ -441,18 +581,61 @@ class RobotHub:
             self._state["state"] = getattr(value, "value", str(value))
         elif label == "work_mode":
             # WorkModeEvent exposes `mode: WorkMode`; older shapes used `work_mode`.
-            value = getattr(event, "work_mode", None) or getattr(event, "mode", event)
-            self._state["work_mode"] = getattr(value, "value", str(value))
+            value = getattr(event, "work_mode", None)
+            if value is None:
+                value = getattr(event, "mode", event)
+            if isinstance(value, WorkMode):
+                self._state["work_mode"] = WORK_MODE_NAMES[value]
+            else:
+                self._state["work_mode"] = getattr(value, "value", str(value))
         elif label == "position":
-            positions = getattr(event, "positions", [])
+            positions = [
+                position
+                for position in getattr(event, "positions", [])
+                if getattr(position, "x", None) is not None
+            ]
             for position in positions:
-                if getattr(position, "x", None) is not None:
-                    self._state["position"] = {"x": position.x, "y": position.y, "a": position.a}
-                    break
+                if getattr(position, "type", None) == PositionType.CHARGER:
+                    self._state["station"] = {
+                        "x": position.x,
+                        "y": position.y,
+                        "a": position.a,
+                    }
+            # getPos emits deebotPos and chargePos. Keep the robot pose separate from the
+            # station; only fall back to the first entry for legacy events without a type.
+            deebot = next(
+                (p for p in positions if getattr(p, "type", None) == PositionType.DEEBOT),
+                None,
+            )
+            if deebot is None and positions and all(
+                getattr(p, "type", None) is None for p in positions
+            ):
+                deebot = positions[0]
+            if deebot is not None:
+                self._state["position"] = {"x": deebot.x, "y": deebot.y, "a": deebot.a}
         elif label == "rooms":
             self._state["rooms"] = [getattr(r, "id", r) for r in getattr(event, "rooms", [])]
         elif label == "map":
-            self._state["map"] = str(event)[:400]
+            active = next(
+                (m for m in getattr(event, "maps", []) if getattr(m, "using", False)),
+                None,
+            )
+            if active is not None:
+                mid = getattr(active, "id", None)
+                scene = self._map_service.scene if self._map_service is not None else None
+                if scene is not None and scene.get("mid") != mid and self._map_service is not None:
+                    self._map_service.invalidate()
+                try:
+                    angle = int(getattr(active, "angle", 0) or 0)
+                except (TypeError, ValueError):
+                    angle = 0
+                self._state["map"] = {
+                    **self._state.get("map", {}),
+                    "mid": mid,
+                    "name": getattr(active, "name", ""),
+                    "angle_deg": angle,
+                    "loaded": bool(scene and scene.get("mid") == mid),
+                }
         await self._broadcast()
 
     async def close(self) -> None:
@@ -467,6 +650,8 @@ class RobotHub:
                 _LOGGER.debug("final stop failed", exc_info=True)
             await self._transport.stop()
         self._state["connected"] = False
+        self._map_service = None
+        self._state["map"] = {**self._state.get("map", {}), "loaded": False}
 
     # -- state / subscribers ---------------------------------------------------------
     @property
@@ -597,7 +782,45 @@ class RobotHub:
         self._last_input = time.monotonic()
         await self.send("clean_V2", {"act": "start", "content": {"type": "mapPoint", "value": f"{x},{y}"}})
 
+    async def _interrupt_motion(self) -> None:
+        """Stop any local pulse/turn sequence before a new autonomous command.
+
+        Returning to the station and starting a room clean are both long autonomous
+        commands. A queued manual pulse must not run after them; if one is active, stop it
+        on the wire first as well. The UI also disables room-confirm while `driving` is set,
+        but this server-side guard means a stale tab (or the manual Rooms field) cannot race.
+        """
+        driving = self._state.get("driving")
+        self._cancel_pulses()
+        self._cancel_turn()
+        self._state["driving"] = None
+        if driving:
+            try:
+                await self._send_move("stop")
+            except Exception:  # noqa: BLE001 - still try to send the real command
+                _LOGGER.warning("move/stop before autonomous command failed", exc_info=True)
+
+    async def return_to_station(self) -> None:
+        """Send the robot back to its charging station.
+
+        The T90 profile exposes `charge` with `{"act": "go"}`. Interrupt any local pulse or
+        turn sequence first so a queued command cannot run after the robot starts docking.
+        """
+        await self._interrupt_motion()
+        self._last_input = time.monotonic()
+        self._state["error"] = None
+        await self.send("charge", {"act": "go"})
+
     async def clean_rooms(self, rooms: list[int], count: int = 1) -> None:
+        """Start a freeClean for one or more rooms.
+
+        Both the tap flow and the manual Rooms field may send several ids; the payload is one
+        ``<count>,<room>`` pair per room. The robot applies its current work mode — this
+        method intentionally does not set one.
+        """
+        await self._interrupt_motion()
+        self._last_input = time.monotonic()
+        self._state["error"] = None
         value = ";".join(f"{count},{room}" for room in rooms)
         await self.send("clean_V2", {"act": "start", "content": {"type": "freeClean", "value": value}})
 
