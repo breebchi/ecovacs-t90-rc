@@ -24,7 +24,8 @@ from server.activity import (  # noqa: E402
     robot_state_name,
     station_state_name,
 )
-from server.hub import RobotHub, Settings  # noqa: E402
+from server.config import Settings  # noqa: E402
+from server.hub import RobotHub  # noqa: E402
 
 EMPTY_ACTIVITY = {
     "robot": {

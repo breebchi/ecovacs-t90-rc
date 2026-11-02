@@ -89,11 +89,22 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from server.auth import create_authenticator  # noqa: E402
-from server.acts import describe_acts, explain_code, move_payload, to_firmware  # noqa: E402
+from server.brands.ecovacs.auth import create_authenticator  # noqa: E402
+from server.brands.ecovacs import mapdata  # noqa: E402
+from server.brands.ecovacs.models import T90_MODEL  # noqa: E402
+from server.brands.ecovacs.motion import (  # noqa: E402
+    describe_acts,
+    explain_code,
+    move_payload,
+    to_firmware,
+)
+from server.brands.ecovacs.replies import (  # noqa: E402
+    reply_body,
+    reply_code,
+    reply_headers,
+    reply_message,
+)
 from server.env import load_env_file  # noqa: E402
-from server import mapdata  # noqa: E402
-from server.replies import reply_body, reply_code, reply_headers, reply_message  # noqa: E402
 
 DEFAULT_COUNTRY = os.environ.get("ECOVACS_COUNTRY", "DE")
 # Fallback profile when the cloud reports a device class this release does not know yet.
@@ -410,7 +421,7 @@ async def cmd_move(args: argparse.Namespace) -> int:
     """Single manual-control command."""
     _require_yes(args, f"drive the robot with act={args.act}")
     async with Session(args) as sess:
-        await sess.send("move", move_payload(args.act, angle=args.angle))
+        await sess.send("move", move_payload(T90_MODEL, args.act, angle=args.angle))
     return 0
 
 
@@ -423,7 +434,7 @@ async def cmd_run(args: argparse.Namespace) -> int:
         try:
             for act, hold_ms in steps:
                 _, rtt = await sess.send(
-                    "move", move_payload(act, angle=args.angle), quiet=True
+                    "move", move_payload(T90_MODEL, act, angle=args.angle), quiet=True
                 )
                 code = "?"
                 print(f"  {act:<10} rtt={rtt * 1000:>6.0f} ms")
@@ -571,7 +582,7 @@ async def cmd_turn(args: argparse.Namespace) -> int:
             print("dry run: robot not driven.")
             return 0
 
-        await sess.send("move", move_payload(act, start["a"]), quiet=True)
+        await sess.send("move", move_payload(T90_MODEL, act, start["a"]), quiet=True)
         # Deliberately no sampling during the hold: getPos costs a round trip and would make
         # the stop late, which is exactly what we are trying to measure precisely.
         hold_started = time.monotonic()
@@ -898,7 +909,7 @@ async def cmd_step(args: argparse.Namespace) -> int:
             return 0
         heading = (start or {}).get("a")
         reply, _ = await sess.send(
-            "move", move_payload(args.act, heading, angle=args.angle)
+            "move", move_payload(T90_MODEL, args.act, heading, angle=args.angle)
         )
         samples = await _sample_poses(sess, args.duration, args.interval)
         # Always end with an explicit stop, whatever the sampling showed.

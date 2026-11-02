@@ -15,6 +15,9 @@ let driverKnown = false;
 let pendingStep = true;
 let lastPosition = null;
 let lastState = null;
+// state.capabilities from the gateway, or null when it does not report one (an older
+// gateway, or a disconnected robot). Null means "assume the pre-capability UI".
+let capabilities = null;
 
 let mapScene = null;
 let mapLoading = false;
@@ -78,9 +81,7 @@ function setDriver(value) {
   const changed = !driverKnown || value !== isDriver;
   driverKnown = true;
   isDriver = value;
-  document.querySelectorAll(".pad button").forEach((b) => {
-    b.disabled = !value;
-  });
+  applyDrivePad();
   $("btn-panic").disabled = !value;
   updateTargetUi();
   updateChargeButton();
@@ -93,15 +94,342 @@ function setDriver(value) {
 }
 
 // ---------------------------------------------------------------------------------
+// capabilities (state.capabilities) — what this robot can actually do
+// ---------------------------------------------------------------------------------
+/* The gateway describes the connected robot with a capability object. The UI uses it to
+ * disable controls that this robot does not implement, instead of letting the command fail
+ * (or, worse, be silently ignored). When the gateway reports no capabilities (an older
+ * gateway, or a disconnected robot) every helper below returns the permissive answer, so
+ * the pre-capability behaviour is kept exactly. */
+const WORK_MODE_LABELS = {
+  vacuum: "vacuum only",
+  mop: "mop only",
+  vacuumAndMop: "vacuum + mop",
+  mopAfterVacuum: "mop after vacuum",
+};
+const TURN_ACTS = new Set(["turnLeft", "turnRight", "turnAround"]);
+
+function capabilityObject() {
+  return capabilities && typeof capabilities === "object" ? capabilities : null;
+}
+
+function driveCapabilities() {
+  const caps = capabilityObject();
+  const drive = caps && caps.drive;
+  return drive && typeof drive === "object" ? drive : null;
+}
+
+function cleaningCapabilities() {
+  const caps = capabilityObject();
+  const cleaning = caps && caps.cleaning;
+  return cleaning && typeof cleaning === "object" ? cleaning : null;
+}
+
+function turnCapabilities() {
+  const drive = driveCapabilities();
+  const turn = drive && drive.turn;
+  return turn && typeof turn === "object" ? turn : null;
+}
+
+function driveActs() {
+  const drive = driveCapabilities();
+  return drive && Array.isArray(drive.acts) ? drive.acts : null;
+}
+
+function supportsDriveAct(act) {
+  if (act === "stop") return true; // stopping is never optional
+  const acts = driveActs();
+  return acts === null ? true : acts.includes(act);
+}
+
+function turnsAvailable() {
+  const turn = turnCapabilities();
+  return turn === null ? true : turn.style !== "none";
+}
+
+function cleanTypes() {
+  const cleaning = cleaningCapabilities();
+  return cleaning && Array.isArray(cleaning.clean_types) ? cleaning.clean_types : null;
+}
+
+function supportsCleanType(cleanType) {
+  const types = cleanTypes();
+  return types === null ? true : types.includes(cleanType);
+}
+
+function roomCountMax() {
+  const cleaning = cleaningCapabilities();
+  const max = cleaning && Number(cleaning.room_count_max);
+  return Number.isInteger(max) && max >= 1 ? max : 5;
+}
+
+function stationAvailable() {
+  const caps = capabilityObject();
+  const station = caps && caps.station;
+  if (!station || typeof station !== "object") return true;
+  return station.available !== false;
+}
+
+function rawCommandsAvailable() {
+  const caps = capabilityObject();
+  if (!caps || typeof caps.raw_commands !== "boolean") return true;
+  return caps.raw_commands;
+}
+
+function mapCapabilities() {
+  const caps = capabilityObject();
+  const map = caps && caps.map;
+  return map && typeof map === "object" ? map : null;
+}
+
+function mapAvailable() {
+  const map = mapCapabilities();
+  return map === null ? true : map.available !== false;
+}
+
+/* Point mode cleans a mapPoint (the "spot" clean type); Room mode a freeClean. */
+function pointModeAvailable() {
+  return mapAvailable() && supportsCleanType("spot");
+}
+
+function roomModeAvailable() {
+  if (!mapAvailable() || !supportsCleanType("rooms")) return false;
+  const map = mapCapabilities();
+  return map === null ? true : map.rooms !== false;
+}
+
+/* Keep the original tooltip so capability gating can be undone. */
+function rememberTitle(element) {
+  if (element && element.dataset.originalTitle == null) {
+    element.dataset.originalTitle = element.title || "";
+  }
+}
+
+/* A control the capability alone owns: disabled means "this robot cannot do it". */
+function gateControl(id, enabled, reason) {
+  const element = $(id);
+  if (!element) return;
+  rememberTitle(element);
+  element.disabled = !enabled;
+  element.title = enabled ? element.dataset.originalTitle : reason;
+}
+
+/* A control some other rule also disables (lease, connected, selection): capability only
+ * ever forces it off; when the capability exists, the original rule decides again. */
+function gateSharedControl(id, enabled, reason) {
+  const element = $(id);
+  if (!element) return;
+  rememberTitle(element);
+  if (!enabled) {
+    element.dataset.capabilityDisabled = "1";
+    element.disabled = true;
+    element.title = reason;
+  } else if (element.dataset.capabilityDisabled === "1") {
+    delete element.dataset.capabilityDisabled;
+    element.title = element.dataset.originalTitle;
+  }
+}
+
+function applyDrivePad() {
+  document.querySelectorAll(".pad button").forEach((button) => {
+    const act = button.dataset.act;
+    if (!act) return;
+    rememberTitle(button);
+    let why = "";
+    let capabilityOk = true;
+    if (act !== "stop") {
+      if (TURN_ACTS.has(act) && !turnsAvailable()) {
+        capabilityOk = false;
+        why = "this robot cannot turn by an angle";
+      } else if (!supportsDriveAct(act)) {
+        capabilityOk = false;
+        why = 'this robot does not support "' + act + '"';
+      }
+    }
+    button.disabled = !isDriver || !capabilityOk;
+    button.title = capabilityOk ? button.dataset.originalTitle : why;
+  });
+}
+
+/* Rebuild #turn-step from capabilities.drive.turn.steps_deg, keeping the selection when
+ * it is still offered and defaulting to 45 degrees otherwise. No-op when the list is unchanged. */
+function rebuildTurnSteps() {
+  const select = $("turn-step");
+  if (!select) return;
+  const turn = turnCapabilities();
+  if (!turn || !Array.isArray(turn.steps_deg)) return;
+  const wanted = turn.steps_deg
+    .map(Number)
+    .filter((step) => Number.isFinite(step) && step > 0);
+  if (!wanted.length) return;
+  const existing = [...select.options].map((option) => Number(option.value));
+  const same = existing.length === wanted.length && existing.every((step, index) => step === wanted[index]);
+  if (same) return;
+  const current = Number(select.value);
+  const keep = wanted.includes(current) ? current : wanted.includes(45) ? 45 : wanted[0];
+  select.innerHTML = "";
+  for (const step of wanted) {
+    const option = document.createElement("option");
+    option.value = String(step);
+    option.textContent = step + "°";
+    option.selected = step === keep;
+    select.appendChild(option);
+  }
+  syncTurnLabels();
+}
+
+/* Rebuild #mode-select from capabilities.cleaning.work_modes, keeping the selection while
+ * it is still supported. Canonical order is preserved (the server returns it that way). */
+function rebuildWorkModes() {
+  const select = $("mode-select");
+  if (!select) return;
+  const cleaning = cleaningCapabilities();
+  if (!cleaning || !Array.isArray(cleaning.work_modes)) return;
+  const wanted = cleaning.work_modes.filter((mode) => WORK_MODE_LABELS[mode]);
+  if (!wanted.length) return;
+  const existing = [...select.options].map((option) => option.value);
+  const same = existing.length === wanted.length && existing.every((mode, index) => mode === wanted[index]);
+  if (same) return;
+  const current = select.value;
+  const keep = wanted.includes(current) ? current : wanted[0];
+  select.innerHTML = "";
+  for (const mode of wanted) {
+    const option = document.createElement("option");
+    option.value = mode;
+    option.textContent = WORK_MODE_LABELS[mode];
+    option.selected = mode === keep;
+    select.appendChild(option);
+  }
+  select.value = keep;
+}
+
+function applyCapabilityControls() {
+  const spotOk = supportsCleanType("spot");
+  const roomsOk = supportsCleanType("rooms");
+  const autoOk = supportsCleanType("auto");
+  gateControl("btn-goto", spotOk, "this robot cannot drive to a point (no spot cleaning)");
+  gateControl("btn-here", spotOk, "this robot cannot drive to a point (no spot cleaning)");
+  gateControl("btn-rooms", roomsOk, 'this robot does not support "rooms" cleaning');
+  gateControl("btn-clean", autoOk, "this robot cannot start an automatic clean");
+
+  const rawOk = rawCommandsAvailable();
+  gateControl("btn-raw", rawOk, "this robot has no raw-command escape hatch");
+  for (const id of ["raw-rcp", "raw-body"]) {
+    const input = $(id);
+    if (!input) continue;
+    rememberTitle(input);
+    input.disabled = !rawOk;
+    input.title = rawOk ? input.dataset.originalTitle : "this robot has no raw-command escape hatch";
+  }
+
+  gateControl(
+    "map-mode-point",
+    pointModeAvailable(),
+    mapAvailable() ? "this robot cannot clean a point" : "this robot has no floorplan",
+  );
+  gateControl(
+    "map-mode-room",
+    roomModeAvailable(),
+    !mapAvailable()
+      ? "this robot has no floorplan"
+      : !supportsCleanType("rooms")
+        ? "this robot does not support room cleaning"
+        : "this robot map has no room polygons",
+  );
+  gateSharedControl("btn-map-reload", mapAvailable(), "this robot has no floorplan");
+  gateSharedControl("btn-map-confirm", mapAvailable(), "this robot has no floorplan");
+
+  const count = $("rooms-count");
+  if (count) {
+    const max = roomCountMax();
+    if (count.max !== String(max)) count.max = String(max);
+  }
+}
+
+/* The pulse gap is a capability of the robot (T90: 5.5 s) unless the gateway overrides it
+ * with the legacy limits.pulse_gap_ms. The element is optional. */
+function applyPulseGap(state) {
+  const pulseGap = $("pulse-gap");
+  if (!pulseGap) return;
+  const drive = driveCapabilities();
+  const gap = drive && drive.pulse_gap_ms != null ? drive.pulse_gap_ms : state?.limits?.pulse_gap_ms;
+  if (gap != null && gap !== "") pulseGap.textContent = String(gap);
+}
+
+/* One place, called from renderState, that turns the gateway's capability object into the
+ * set of controls the page offers. Disconnected or capability-less frames mean "no
+ * information", not "nothing supported": the page keeps its pre-capability behaviour. */
+function applyCapabilities(state) {
+  capabilities = capabilitiesFromState(state);
+  applyDrivePad();
+  rebuildTurnSteps();
+  rebuildWorkModes();
+  applyCapabilityControls();
+  applyPulseGap(state);
+  const modeOk = mapMode === "room" ? roomModeAvailable() : pointModeAvailable();
+  if (!modeOk && (pointModeAvailable() || roomModeAvailable())) {
+    mapMode = pointModeAvailable() ? "point" : "room";
+    updateMapModeUi();
+    if (mapTarget || roomTargets.length) clearSelection("Map controls changed — pick a new target or room.");
+  } else if (!modeOk && (mapTarget || roomTargets.length)) {
+    clearSelection();
+  }
+  updateChargeButton();
+  updateTargetUi();
+}
+
+// ---------------------------------------------------------------------------------
 // rendering
 // ---------------------------------------------------------------------------------
+function capabilitiesFromState(state) {
+  return state?.connected && state.capabilities && typeof state.capabilities === "object"
+    ? state.capabilities
+    : null;
+}
+
+/* "name · brand model" when the gateway reports identity; the old "name · class" when
+ * it does not, so an older gateway still renders the same header. */
+function deviceLabel(state) {
+  const device = state?.device || {};
+  if (!device.name) return "not connected";
+  const brand = device.brand ? String(device.brand) : "";
+  const model = device.class || device.model || null;
+  if (!brand) return device.name + " · " + (device.class ?? "?");
+  return model ? device.name + " · " + brand + " " + model : device.name + " · " + brand;
+}
+
+/* state.device.profile* — which model generation the brand resolved for this robot.
+ * Absent on an older gateway: the row then shows a dash, with no warning. */
+function applyDeviceProfile(device) {
+  const el = $("st-profile");
+  if (!el) return;
+  const profile = device || {};
+  const label = profile.profile_label || profile.profile || "—";
+  const notes = [];
+  if (profile.profile_supported === false) notes.push("borrowed");
+  if (profile.profile_verified === false) notes.push("unverified");
+  const suffix = notes.length ? " (" + notes.join(", ") + ")" : "";
+  el.textContent = label + suffix;
+  el.classList.toggle("warn", notes.length > 0);
+  const parts = [];
+  if (profile.protocol) parts.push("protocol " + String(profile.protocol));
+  if (profile.profile_label || profile.profile) parts.push("profile " + String(label));
+  if (profile.profile_supported === false) {
+    parts.push("no profile matched this device class, so a borrowed capability profile is in use — capabilities may be wrong");
+  }
+  if (profile.profile_verified === false) {
+    parts.push("this profile was inferred, not measured on this hardware — treat its behaviour as unverified");
+  }
+  el.title = parts.length ? parts.join(" · ") : "the model profile this brand resolved for the robot";
+}
+
 function renderState(s) {
   lastState = s;
+  capabilities = capabilitiesFromState(s);
   maybeLoadMap(s);
   renderActivity(s);
-  $("device-name").textContent = s.device?.name
-    ? `${s.device.name} · ${s.device.class ?? "?"}`
-    : "not connected";
+  $("device-name").textContent = deviceLabel(s);
+  applyDeviceProfile(s.device);
 
   const connected = !!s.connected;
   setBadge("conn-badge", connected ? "online" : "offline", connected ? "ok" : "bad");
@@ -122,8 +450,7 @@ function renderState(s) {
     ? `x=${Math.round(s.position.x)} y=${Math.round(s.position.y)} a=${Math.round(s.position.a)}°`
     : "—";
   if (s.limits?.watchdog_ms) $("wd-ms").textContent = s.limits.watchdog_ms;
-  const pulseGap = $("pulse-gap");
-  if (pulseGap && s.limits?.pulse_gap_ms) pulseGap.textContent = s.limits.pulse_gap_ms;
+
   if (s.position) {
     if (pendingStep && lastPosition && (s.position.x !== lastPosition.x || s.position.y !== lastPosition.y)) {
       const dx = s.position.x - lastPosition.x;
@@ -139,8 +466,7 @@ function renderState(s) {
   renderLog(s.log ?? []);
   $("btn-disconnect").disabled = !connected;
   $("btn-connect").disabled = connected;
-  updateTargetUi();
-  updateChargeButton();
+  applyCapabilities(s);
   scheduleMapDraw();
 }
 
@@ -604,6 +930,20 @@ function maybeLoadMap(state) {
     }
     return;
   }
+  if (!mapAvailable()) {
+    if (mapScene) {
+      mapScene = null;
+      mapHover = null;
+      clearSelection();
+      updateHoverUi();
+      updateMapMeta();
+      scheduleMapDraw();
+    }
+    $("map-empty").hidden = false;
+    $("map-empty").textContent = "This robot has no floorplan — the map controls are disabled.";
+    $("map-meta").textContent = "no floorplan";
+    return;
+  }
   const summary = state.map || {};
   const stale = mapScene && summary.mid && mapScene.mid !== summary.mid;
   if (stale && (mapTarget || roomTargets.length)) {
@@ -747,7 +1087,7 @@ function roomSelectionLine(rooms, count, workMode) {
  * Rooms escape hatch and a room clean. Do not add a second one here. */
 function roomCount() {
   const raw = Number($("rooms-count").value);
-  return Number.isInteger(raw) && raw >= 1 && raw <= 5 ? raw : null;
+  return Number.isInteger(raw) && raw >= 1 && raw <= roomCountMax() ? raw : null;
 }
 
 function currentWorkMode() {
@@ -776,10 +1116,12 @@ function stationDistanceMm() {
 function updateChargeButton() {
   const button = $("btn-charge");
   const connected = !!lastState?.connected;
+  const noStation = !stationAvailable();
   const distance = stationDistanceMm();
   const atStation = distance != null && distance < 75;
-  button.disabled = !isDriver || !connected || atStation;
-  if (!isDriver) button.title = "take control first (read-only view)";
+  button.disabled = !isDriver || !connected || atStation || noStation;
+  if (noStation) button.title = "this robot reports no charging station";
+  else if (!isDriver) button.title = "take control first (read-only view)";
   else if (!connected) button.title = "not connected";
   else if (atStation) button.title = "already at the charging station";
   else button.title = 'send charge {"act":"go"} — return to the charging station';
@@ -800,6 +1142,8 @@ function updateMapModeUi() {
 
 function setMapMode(mode) {
   if (mode !== "point" && mode !== "room") return;
+  if (mode === "room" && !roomModeAvailable()) return;
+  if (mode === "point" && !pointModeAvailable()) return;
   if (mode === mapMode) return;
   mapMode = mode;
   clearSelection(); // a tap must never carry a target across modes
@@ -944,7 +1288,7 @@ function updateRoomUi() {
   if (roomIds.some((id) => id == null)) {
     warns.push("A selected room polygon has no numeric room id — not selectable.");
   }
-  if (count == null) warns.push("Count must be a whole number from 1 to 5.");
+  if (count == null) warns.push("Count must be a whole number from 1 to " + roomCountMax() + ".");
   if (lastState?.driving != null) {
     warns.push("A manual pulse or turn is still running — wait for it to finish before cleaning rooms.");
   }
@@ -1024,6 +1368,8 @@ function toggleRoomAtPoint(point) {
 
 function onMapClick(event) {
   if (!mapScene || !lastState?.connected) return;
+  if (mapMode === "room" && !roomModeAvailable()) return;
+  if (mapMode === "point" && !pointModeAvailable()) return;
   const geometry = canvasGeometry();
   if (!geometry) return;
   const point = mapPointAtEvent(event, geometry);
@@ -1089,7 +1435,7 @@ function confirmRoom() {
     return;
   }
   if (count == null) {
-    showBanner("Count must be a whole number from 1 to 5 — nothing was sent.", "err");
+    showBanner("Count must be a whole number from 1 to " + roomCountMax() + " — nothing was sent.", "err");
     return;
   }
   const value = roomCleanValue(count, roomIds);
@@ -1476,6 +1822,10 @@ function pulse(act) {
     highlight(null);
     return;
   }
+  if (!supportsDriveAct(act)) {
+    showBanner('This robot does not support "' + act + "\".", "err");
+    return;
+  }
   const count = Math.max(1, Math.min(Number($("pulses").value) || 1, 10));
   pendingStep = true;
   highlight(act);
@@ -1486,6 +1836,10 @@ function pulse(act) {
 function turnBy(direction) {
   if (!isDriver) {
     showBanner("Take control first (read-only view).", "err");
+    return;
+  }
+  if (!turnsAvailable()) {
+    showBanner("This robot cannot turn by an angle.", "err");
     return;
   }
   pendingStep = true;
@@ -1525,7 +1879,7 @@ function turnStep() {
 }
 
 function syncTurnLabels() {
-  const label = `${turnStep()}°`;
+  const label = turnsAvailable() ? turnStep() + "°" : "—";
   $("turn-left-label").textContent = label;
   $("turn-right-label").textContent = label;
 }
@@ -1545,6 +1899,7 @@ window.addEventListener("keydown", (e) => {
   const move = MOVE_KEYS[key];
   const turn = TURN_KEYS[key];
   if (!move && !turn) return;
+  if ((move && !supportsDriveAct(move)) || (turn && !turnsAvailable())) return;
   e.preventDefault();
   if (e.repeat) return;
   if (move) pulse(move);

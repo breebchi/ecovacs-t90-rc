@@ -41,7 +41,7 @@ Measured volume for this map:
 
 ## 1. The reply envelope
 
-All four replies arrive in the same wrapped `iot/p2p` envelope. `server/replies.py` already
+All four replies arrive in the same wrapped `iot/p2p` envelope. `server/brands/ecovacs/replies.py` already
 unwraps it; the fields that matter here are `resp.body.code`, `resp.body.data` and
 `resp.header`:
 
@@ -517,7 +517,7 @@ driving into the wrong room.
 | `map-trace.decoded.json` | `{x, y, connected}` points (empty here) |
 | `summary.json` | active map, request codes/latencies, compressed sizes, counts, bounds |
 
-Decoder: [`server/mapdata.py`](../server/mapdata.py). It is pure and unit-tested in
+Decoder: [`server/brands/ecovacs/mapdata.py`](../server/brands/ecovacs/mapdata.py). It is pure and unit-tested in
 [`tests/test_mapdata.py`](../tests/test_mapdata.py) with synthetic payloads, so the repository
 does not need to contain a real floor plan to test the format. `mapdump` itself is the only
 network-touching part.

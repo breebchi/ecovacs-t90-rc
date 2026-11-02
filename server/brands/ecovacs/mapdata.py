@@ -25,7 +25,7 @@ import lzma
 import struct
 from typing import Any
 
-from server.replies import reply_body
+from .replies import reply_body
 
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 XZ_MAGIC = b"\xfd7zXZ\x00"

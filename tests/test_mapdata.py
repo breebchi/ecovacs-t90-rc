@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server import mapdata  # noqa: E402
+from server.brands.ecovacs import mapdata  # noqa: E402
 
 
 def _compress_zstd(raw: bytes) -> bytes:

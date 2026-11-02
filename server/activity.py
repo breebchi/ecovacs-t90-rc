@@ -1,7 +1,8 @@
 """What the robot and the base station are currently doing.
 
 A pure model: no asyncio, no MQTT, no filesystem, no clock of its own. `RobotHub` feeds it
-from deebot-client events and manual-drive commands, and exposes the result as the
+from the brand-neutral events in `server.robot.events` (a brand adapter has already
+normalized the vendor values) and from manual-drive commands, and exposes the result as the
 `activity` key of `GET /api/state` (and of every websocket state frame).
 
 Two details shape the snapshot:

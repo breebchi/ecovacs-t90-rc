@@ -72,7 +72,7 @@ Conclusions:
    "about a metre" settles mm over cm (cm would be a 9.7 m step).
 4. **`turnLeft` is not a valid act.** The firmware rejects it with `20011 "format error"` while
    the RCP itself is fine. The real names are `SpinLeft` / `SpinRight` (and `trunAround`, their
-   typo). Taken from `ecovacs-deebot.js` `MOVE_ACTION`, wired up in `server/acts.py`.
+   typo). Taken from `ecovacs-deebot.js` `MOVE_ACTION`, wired up in `server/brands/ecovacs/motion.py` (wire names now come from a `ModelProfile`).
 
 ### E2b — turning  ✅ answered (after three wrong guesses)
 
@@ -103,7 +103,7 @@ Conclusions:
 | 500 ms (stop dispatched at 565 ms) | **28°** |
 
 Interrupting works, at ~50°/s. So the angle model is `hold = degrees ÷ 50°/s`, implemented in
-`server/acts.py::turn_hold_ms` and used by the hub for every turn the UI sends. The pad offers
+`server/brands/ecovacs/motion.py::turn_hold_ms` and used by the hub for every turn the UI sends. The pad offers
 15/30/45/90/180° steps; accuracy is roughly ±5° because the stop command itself has publish
 latency.
 

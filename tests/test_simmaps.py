@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server import mapdata, simmaps  # noqa: E402
+from server.brands.ecovacs import mapdata, simmaps  # noqa: E402
 
 
 class SimulatedRoomTests(unittest.TestCase):

@@ -89,6 +89,94 @@ async def main(base: str) -> int:
             str(station),
         )
 
+        print("capabilities")
+        capabilities = state.get("capabilities") or {}
+        drive_caps = capabilities.get("drive") or {}
+        cleaning_caps = capabilities.get("cleaning") or {}
+        map_caps = capabilities.get("map") or {}
+        check.expect(
+            "state reports a simulator",
+            state.get("simulated") is True,
+            str(state.get("simulated")),
+        )
+        check.expect(
+            "device reports the ecovacs brand",
+            (state.get("device") or {}).get("brand") == "ecovacs",
+            json.dumps(state.get("device")),
+        )
+        check.expect(
+            "device.profile is t90",
+            (state.get("device") or {}).get("profile") == "t90",
+            json.dumps(state.get("device")),
+        )
+        check.expect(
+            "device.profile_verified true",
+            (state.get("device") or {}).get("profile_verified") is True,
+            json.dumps(state.get("device")),
+        )
+        check.expect(
+            "device.profile_supported true",
+            (state.get("device") or {}).get("profile_supported") is True,
+            json.dumps(state.get("device")),
+        )
+        check.expect(
+            "capabilities.drive.acts contains forward",
+            "forward" in (drive_caps.get("acts") or []),
+            str(drive_caps.get("acts")),
+        )
+        check.expect(
+            "capabilities.drive.pulse_gap_ms present",
+            isinstance(drive_caps.get("pulse_gap_ms"), (int, float)),
+            str(drive_caps.get("pulse_gap_ms")),
+        )
+        check.expect(
+            "capabilities.cleaning.work_modes non-empty",
+            bool(cleaning_caps.get("work_modes")),
+            str(cleaning_caps.get("work_modes")),
+        )
+        check.expect(
+            "capabilities.map.available true",
+            map_caps.get("available") is True,
+            str(map_caps),
+        )
+
+        print("brands catalogue")
+        async with session.get(f"{base}/api/brands") as resp:
+            brands_payload = await resp.json()
+            check.expect("GET /api/brands", resp.status == 200, str(resp.status))
+        brands = {
+            entry.get("name"): entry
+            for entry in (brands_payload.get("brands") or [])
+        }
+        ecovacs = brands.get("ecovacs") or {}
+        models = {model.get("id"): model for model in (ecovacs.get("models") or [])}
+        check.expect(
+            "brands lists ecovacs",
+            "ecovacs" in brands,
+            str(sorted(name for name in brands if name)),
+        )
+        check.expect(
+            "ecovacs family has both models",
+            set(models) == {"t90", "legacy"},
+            str(sorted(models)),
+        )
+        check.expect(
+            "catalogue marks t90 verified",
+            (models.get("t90") or {}).get("verified") is True,
+            json.dumps(models.get("t90")),
+        )
+        check.expect(
+            "catalogue marks legacy unverified",
+            (models.get("legacy") or {}).get("verified") is False,
+            json.dumps(models.get("legacy")),
+        )
+        check.expect(
+            "catalogue exposes t90 capabilities",
+            isinstance((models.get("t90") or {}).get("capabilities"), dict)
+            and bool((models.get("t90") or {}).get("capabilities")),
+            json.dumps((models.get("t90") or {}).get("capabilities")),
+        )
+
         print("activity: initial state")
         robot_states = {
             "idle", "cleaning", "returning", "docked", "paused", "error", "manual", "unknown",

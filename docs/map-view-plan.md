@@ -28,12 +28,12 @@ add UI, gateway endpoints or motion; those are M2–M4.
   centres, bounds and revision. `?refresh=1` bypasses the cache.
 - `server/map_service.py` fetches `getCachedMapInfo` + `getMapInfo_V2` + `getMapSet_V2` through
   the library's **typed** map commands (so `CustomCommand`'s re-dispatch bug no longer logs a
-  spurious `getMapSet` parse error), decodes with `server/mapdata.py`, and caches the scene in
+  spurious `getMapSet` parse error), decodes with `server/brands/ecovacs/mapdata.py`, and caches the scene in
   `.cache/maps/<mid>-<backupId>-<mts>.json` (gitignored).
 - The browser renders it on a canvas: outline, room fills/names, dashed block lines, live robot
   position/heading, scale bar, and a Reload button. The viewport transform is fit + y-flip plus
   the map `angle`.
-- `--simulate` serves a synthetic two-room map (`server/simmaps.py`), so the overlay works
+- `--simulate` serves a synthetic two-room map (`server/brands/ecovacs/simmaps.py`), so the overlay works
   without an account and smoke tests cover `/api/map`.
 - Still read-only: no click-to-go and no room taps (M3/M4).
 
@@ -260,10 +260,10 @@ tap confirmation flow.
 | `server/hub.py` | `goto(x, y)` sends `mapPoint`, `clean_rooms()` sends `freeClean`, `return_to_station()` sends `charge`; `_interrupt_motion()` guards autonomous commands; `_apply("position")` caches the robot and station poses; `WORK_MODE_NAMES` exposes the work-mode enum by name |
 | `server/main.py` | `/api/map` and `/api/goto`; the WS streams state and gates `goto`/`rooms`/`charge` by the drive lease |
 | `server/map_service.py` | fetch/decode/cache the scene; `?refresh=1` bypasses the cache |
-| `server/simmaps.py` | synthetic two-room map, `SIM_ROOM_CENTRES`, and the `freeClean` pair parser used by `--simulate` |
+| `server/brands/ecovacs/simmaps.py` | synthetic two-room map, `SIM_ROOM_CENTRES`, and the `freeClean` pair parser used by `--simulate` |
 | `web/app.js` | canvas drawing, station marker, Point/Room modes, multi-room/point selection, confirmation bar, dry-run, pad |
 | `web/viewport.js` | forward/inverse map transform and smallest-area room hit testing, shared with the Node tests |
-| `server/mapdata.py` | pure decoder for the four map payloads |
+| `server/brands/ecovacs/mapdata.py` | pure decoder for the four map payloads |
 | `docs/map-format.md` | measured schema, extent, and the viewport transform |
 | `docs/protocol.md` §3.4 | the map command table with the V1/V2 caveat |
 | `docs/findings.md` | measured values, and how to record new ones |

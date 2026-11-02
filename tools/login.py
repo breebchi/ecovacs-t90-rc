@@ -32,14 +32,14 @@ from deebot_client.exceptions import (  # noqa: E402
 )
 from deebot_client.util import md5  # noqa: E402
 
-from server.auth import (  # noqa: E402
+from server.brands.ecovacs.auth import (  # noqa: E402
     Login2Client,
     account_file_path,
     load_account,
     save_account,
 )
+from server.brands.ecovacs.config import EcovacsSettings, client_device_id  # noqa: E402
 from server.env import load_env_file  # noqa: E402
-from server.hub import Settings, client_device_id  # noqa: E402
 
 
 def prompt_code() -> str:
@@ -78,7 +78,7 @@ async def describe(auth: Authenticator) -> None:
 
 
 async def run() -> int:
-    cfg = Settings()
+    cfg = EcovacsSettings()
     if not cfg.email or not cfg.password:
         print("fill in ECOVACS_EMAIL and ECOVACS_PASSWORD in .env first", file=sys.stderr)
         return 1

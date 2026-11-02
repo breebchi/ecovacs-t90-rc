@@ -7,6 +7,16 @@ Built and verified against a **DEEBOT T90 PRO OMNI** (`class twunby`, firmware 1
 The T90 family speaks a newer dialect than the well-known Ecovacs libraries assume, and this
 repo documents that dialect in [`docs/protocol.md`](docs/protocol.md).
 
+The gateway is also **brand-neutral, and treats every brand as a family of robot
+generations**. The HTTP/WebSocket API, the safety rules, the state cache and the map cache are
+a small core (`server/hub.py`, `server/main.py`, `server/map_service.py`) behind the frozen
+interfaces in `server/robot/`. A new brand is a package plus one registration line; a new
+generation inside an existing brand is a model profile in that brand's catalogue (and, only
+when the wire protocol really differs, a brand-internal implementation choice). The resolved
+profile, its protocol label and whether it was measured are exposed in `state.device` and
+`GET /api/brands`. See [`docs/architecture.md`](docs/architecture.md) and
+[`docs/adding-a-brand.md`](docs/adding-a-brand.md).
+
 ```bash
 ./start.sh --login     # first run: installs, logs in, starts serving
 open http://127.0.0.1:8766
@@ -16,8 +26,15 @@ open http://127.0.0.1:8766
 
 ## What it does
 
-A small self-hosted gateway plus a single-page UI. The gateway holds the one MQTT session the
+A small self-hosted gateway plus a single-page UI. The gateway holds the one session the
 robot allows, and the browser talks to it over a WebSocket.
+
+The core is brand-neutral: `server/hub.py` owns the safety rules and state, `server/main.py`
+the HTTP/WebSocket seam, and every vendor detail sits behind the interfaces in `server/robot/`.
+The Ecovacs T90 is the first brand package (`server/brands/ecovacs/`); another brand is a new
+package plus one registration line. Inside a brand, each supported generation is a
+`ModelProfile` in a model catalogue: `GET /api/brands` lists the known models, their protocol
+labels and whether they were measured on hardware.
 
 | Feature | What it actually sends |
 |---|---|
@@ -83,6 +100,10 @@ that matters:
 No Raspberry Pi, no soldering, no firmware. The robot is only reachable through Ecovacs'
 cloud broker, so the robot and this machine can be anywhere.
 
+That list is for the Ecovacs brand. The gateway itself boots without credentials (the UI is
+usable with `--simulate` and no account); a different brand supplies its own settings and
+link implementation behind the same API.
+
 ---
 
 ## Setup
@@ -146,12 +167,15 @@ a busy port.
 | `./start.sh --port 9000` | listen elsewhere |
 | `./start.sh --setup-only` | install dependencies and exit |
 
-The script sets `ECOVACS_AUTOCONNECT=1`, so the robot session opens at boot rather than
-waiting for a click.
+The script sets `ECOVACS_AUTOCONNECT=1` (the legacy name for `ROBOT_AUTOCONNECT`), so the
+robot session opens at boot rather than waiting for a click.
 
-Tuning, if your robot turns at a different speed: `ECOVACS_TURN_RATE_DEG_S` (default 51.4) is
-the degrees-per-second used to convert an angle into a hold time. Measure two or three holds
-with `probe.py turn left --ms 500 --yes` / `--ms 1000 --yes` and fit
+Tuning, if your robot turns at a different speed: `ECOVACS_TURN_RATE_DEG_S` (default 51.4, an
+Ecovacs brand setting) is the degrees-per-second used to convert an angle into a hold time; the
+rest of the dialect comes from the selected `ModelProfile`. Force one with
+`ECOVACS_PROFILE=t90` (measured) or `ECOVACS_PROFILE=legacy` (older dialect, **UNVERIFIED** —
+see [`docs/adding-a-brand.md`](docs/adding-a-brand.md#10-adding-a-model-to-an-existing-brand)).
+Measure two or three holds with `probe.py turn left --ms 500 --yes` / `--ms 1000 --yes` and fit
 `degrees ÷ (rotation ÷ hold_seconds)`.
 
 Prefer to drive it by hand? The script only wraps:
@@ -390,27 +414,54 @@ owners will actually use.
 ## How it works
 
 ```text
-┌────────────┐   WebSocket    ┌──────────────────────────┐   MQTT/TLS 443   ┌──────────┐
-│  browser   │◄──────────────►│  gateway (single writer) │◄────────────────►│ Ecovacs  │
-│ pad, spots │  state pushed  │  · owns the MQTT session │  iot/p2p/…       │ cloud    │
-│ raw RCP    │  on change     │  · pulse queue           │                  └────┬─────┘
-└────────────┘                │  · stop / watchdog rules │                       │
-                              └──────────────────────────┘                  ┌────▼─────┐
-                                                                            │  robot   │
-                                                                            └──────────┘
+browser (web/)
+   │  HTTP + WebSocket: /api/state, /api/map, /ws
+   ▼
+server/main.py             FastAPI seam: routes, drive lease, WS dispatch
+   ▼
+server/hub.py              RobotHub: single writer, watchdog, pulse/turn orchestration,
+   ▼                       capability validation, command log, state cache, activity model
+server/robot/              brand-neutral contracts (RobotDriver, events, capabilities, …)
+   ▲
+   │  implements the contracts
+server/brands/ecovacs/     EcovacsDriver, ModelProfile, EventBus adapter, T90MapProvider
+   ▼
+CloudLink / SimulatedLink  native deebot-client events up, RCP requests down
+   ▼
+Ecovacs cloud (MQTT/TLS 443)  ──►  robot + charging station
 ```
 
-The protocol, in one paragraph: log in over REST (`gl-<country>-api.ecovacs.com`, md5 + RSA
-signed) to get a token, open MQTT over TLS to `mq-<continent>.ecouser.net:443` with
+The core rectangle knows no brand: the Ecovacs package is one implementation of the contracts,
+and the simulated robot runs the same `EcovacsDriver` with `SimulatedLink` injected — so
+`--simulate` exercises the production translation path, not a shadow one. A robot with no
+floorplan or no station simply declares that in its capability object.
+
+The Ecovacs protocol, in one paragraph: log in over REST (`gl-<country>-api.ecovacs.com`, md5 +
+RSA signed) to get a token, open MQTT over TLS to `mq-<continent>.ecouser.net:443` with
 `{user_id}@ecouser/{client_id}` as the client id, subscribe to `iot/atr/…` and `iot/p2p/…`,
 and publish JSON envelopes `{"header": {"pri","ts","tzm","ver"}, "body": {"data": …}}`.
 Replies carry a firmware version and a `code`: `0` ok, `20003` not supported, `20004` bad act,
 `20011` unknown type. Full command reference: [`docs/protocol.md`](docs/protocol.md).
 
-**The HTTP/WebSocket API is deliberately a seam.** `GET /api/state`, `POST /api/connect`,
-`/api/stop`, `/api/drive/{act}`, `/api/goto`, `/api/rooms`, `/api/mode`, `/api/clean`,
-`/api/raw`, plus `WS /ws`. Swapping the Python gateway for a Java or TypeScript one later
-should not require touching the UI.
+**The HTTP/WebSocket API is deliberately a seam.** `GET /api/state`, `GET /api/brands`,
+`GET /api/map`, `POST /api/connect`, `/api/stop`, `/api/drive/{act}`, `/api/turn`, `/api/goto`,
+`/api/rooms`, `/api/mode`, `/api/clean`, `/api/raw`, plus `WS /ws`. `GET /api/state` carries
+`device.brand`/`device.model`, the resolved `device.profile`/`profile_label`/`protocol`/
+`profile_verified`/`profile_supported`, and a `capabilities` object (drive acts, turn style,
+clean types, station/map/raw support); the browser disables controls from the capabilities and
+shows the profile status, never from a brand name. `GET /api/brands` is connection-free: it
+lists every registered brand and its model catalogue (`id`, `label`, `protocol`, `verified`,
+`note`, matching rules, declared capabilities). Swapping the Python gateway for a Java or
+TypeScript one later should not require touching the UI.
+
+**A brand is a family of robots.** Adding a brand means implementing `RobotDriver` +
+`BrandPlugin` (including `known_models()`) and registering the plugin — no edits to the hub,
+the API or the UI. A new generation inside an existing brand is a `ModelProfile`/catalogue
+entry; when its wire protocol differs, the brand selects a different underlying implementation
+internally and the core still only sees the same `RobotDriver` contract. Start at
+[`docs/adding-a-brand.md`](docs/adding-a-brand.md) (the "add the next generation" walkthrough);
+the layering, interface table and SOLID mapping are in
+[`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -432,22 +483,32 @@ joystick's command builder out of the APK — not for shipping a modded app.
 ## Tests
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # 105 unit tests
+.venv/bin/python -m unittest discover -s tests -p "test_*.py"   # unit suite
 ./start.sh --simulate --port 8790 &                              # then:
-.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # 66 end-to-end checks
+.venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # end-to-end suite
 ```
 
 The smoke test refuses to run unless the server reports `simulated: true` (a read-only GET
 first, before any command is sent), so it cannot command the real robot by accident.
 
 Unit tests cover the credential-file guarantees, the `login2`/risk-verify state machine, the
-map-payload decoder, the gateway's map loader/disk cache (synthetic zstd payloads, so no real
-floor plan is committed), the simulator's room centres and multi-room `freeClean` parser,
-the pure activity model (35 tests: state-name normalization from the library's IntEnums, ints
+map-payload decoder, the generic map loader/disk cache (a fake `MapProvider` and synthetic zstd
+payloads, so no real floor plan is committed), the simulator's room centres and multi-room
+`freeClean` parser, the brand-neutral contracts (capability payload shape, the turn-hold model,
+`CommandResult` wire shape, registry behaviour and protocol conformance of the test doubles),
+the model-family contracts (`DeviceMatch`/`ModelProfile`/`ModelCatalog` matching order, forced
+and borrowed resolution, `/api/brands` description without a connection) together with a fake
+two-generation brand driven through the same hub and API, the pure activity model
+(state-name normalization from the library's IntEnums, ints
 and strings; the manual-driving overlay and exactly which transitions history records; history
 order and the 12-entry cap; `since` restarts; stats/error/availability; reset), the gateway
-lifecycle (startup sends only read-only commands; an idle shutdown sends no `move` — a running
-manual sequence still gets `stop`) and the browser viewport transform. The transform tests run the same `web/viewport.js` the UI loads, through
+lifecycle over an injected fake driver (startup sends only read-only commands; an idle shutdown
+sends no `move` — a running manual sequence still gets `stop`), the hub command and safety rules
+over that fake driver (pulses, hold turns, watchdog, panic stop, capability validation), the
+HTTP 400/502 mapping for unsupported commands and link failures, the Ecovacs per-generation
+model profiles and canonical event adapter (through a recording `RobotLink`) and the browser
+viewport transform.
+The transform tests run the same `web/viewport.js` the UI loads, through
 Node (`node --test tests/viewport.test.js`, also invoked by `tests/test_viewport.py`; skipped
 without Node 18+), and check the forward/inverse pair for map angles 0/90/180/270 plus
 point-in-bounds and room hit testing: gap/outside points, boundary-inclusive edges, and
@@ -460,9 +521,13 @@ takeover and panic stop — plus the activity view: initial robot/station states
 availability, the manual overlay during a pulse and its removal afterwards, live stats after a
 room clean, the charge / `stop_and_return` station cycle (docked, a busy station state, then
 idle, with `at_station` true), raw `stationAction`, history ordering/cap and unchanged
-connected/simulated flags.
+connected/simulated flags. It also pins the model-family contract: `GET /api/brands` lists the
+Ecovacs catalogue (T90 measured, legacy UNVERIFIED), `device.brand`, `device.profile`,
+`device.profile_verified`, `device.profile_supported`, the capability object and `limits` are
+present in `/api/state`, and the simulated T90 declares every drive act, every clean type, a
+map, a station and raw commands.
 
-There is also a headless-Chrome check of the *rendered* panel (43 checks, needs Google Chrome):
+There is also a headless-Chrome check of the *rendered* panel (needs Google Chrome):
 `.tmp/m5_activity_check.py <url>`. It asserts the panel sits between the banner and the map, the
 robot label is `Idle` at the start and `Cleaning` after a clean started through Room mode, the
 timers match `for Ns` and tick, the history rows carry `HH:MM:SS` timestamps (including
@@ -476,6 +541,15 @@ and its screenshots live in `.tmp/` and are gitignored.
 
 ## Roadmap
 
+- **done** — brand/model-pluggable architecture: the core depends on the interfaces in
+  `server/robot/` (`RobotDriver`, `EventSource`, `MapProvider`, `RobotLink`, `BrandPlugin`);
+  all Ecovacs code is in `server/brands/ecovacs/`. A brand is a *family*: its model catalogue
+  (`ModelProfile` + `DeviceMatch` + `ModelCatalog`, with protocol label and verification
+  status) is exposed through `GET /api/brands` and the resolved generation through
+  `state.device.profile*`. A new brand is a package plus plugin registration; a new generation
+  is a catalogue entry (plus a brand-internal implementation only if the protocol differs).
+  Contract and layering: [`docs/architecture.md`](docs/architecture.md); the generation
+  walkthrough: [`docs/adding-a-brand.md`](docs/adding-a-brand.md).
 - **next** — finish the activity verification on the real robot. The read-only queries are done
   (see the activity section: `time` is seconds, `getStationState` is supported), but the
   `onWorkState`/`onStats` *pushes* and the emptying → washing → drying phases during a real
@@ -524,20 +598,30 @@ and its screenshots live in `.tmp/` and are gitignored.
 
 ```text
 start.sh              prepare + start (idempotent; --simulate, --login, --port)
-server/hub.py         the brain: single MQTT writer, pulse queue, watchdog, throttling
+server/robot/         brand-neutral contracts: identity, capabilities, canonical events,
+                      CommandResult, RobotDriver/EventSource/MapProvider/RobotLink,
+                      BrandPlugin/BrandRegistry, model family (DeviceMatch/ModelProfile/
+                      ModelCatalog) and describe_brands()
+server/config.py      gateway-wide Settings (ROBOT_* names, legacy ECOVACS_* fallbacks)
+server/hub.py         the brain: single writer, pulse/turn queue, watchdog, capability
+                      validation, command log, state cache, activity integration
 server/activity.py    pure "what is it doing?" model: state names, manual overlay, history
-server/main.py        FastAPI HTTP + WebSocket seam (the stable contract for a rewrite)
-server/auth.py        the 1013 workaround: v2 login2 + emailed risk verification
+server/main.py        FastAPI HTTP + WebSocket seam; registers the built-in brands once;
+                      GET /api/brands exposes the model catalogues
 server/env.py         tiny `.env` reader for local credentials (no dependencies)
-server/replies.py     unwraps the two reply envelopes Ecovacs uses
-server/mapdata.py     pure decoder for the V2 map payloads (zstd/LZMA, mm vectors)
-server/map_service.py fetch/decode/cache the floorplan scene for `/api/map`
-server/simmaps.py     synthetic two-room map used by `--simulate`
-web/                  dependency-free UI: map canvas, point/room modes, pad, spot cleaning, raw RCP
+server/map_service.py generic map cache/scene service (consumes a brand MapProvider)
+server/brands/ecovacs/ the Ecovacs brand family: EcovacsDriver, CloudLink/SimulatedLink,
+                      EventBus adapter, T90MapProvider, models.py catalogue (EcovacsModel,
+                      T90 measured / legacy UNVERIFIED, per-generation protocols), auth +
+                      map decoder + simulator map
+web/                  dependency-free UI: capability-driven pad, map canvas, point/room modes,
+                      spot cleaning, raw RCP, current activity
 web/viewport.js       forward/inverse map viewport transform (also unit-tested under Node)
 tools/login.py        one-time interactive login
 tools/probe.py        protocol probe: devices, dump, mapdump, step, move, goto, rooms, raw, stop
-tests/                unit tests + end-to-end suite (tests/test_activity.py: activity model)
+tests/                unit tests + end-to-end suite (tests/support.py: brand-neutral fakes)
+docs/architecture.md  layers, interfaces, flows, canonical vocabulary, SOLID mapping
+docs/adding-a-brand.md brand-family guide: catalogue, protocol patterns, next-generation walkthrough
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
 docs/findings.md      measurements on real hardware, and how to take more
 docs/map-format.md    measured V2 map payload schema + the two map answers (M1)

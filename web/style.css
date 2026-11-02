@@ -257,6 +257,7 @@ label { color: var(--muted); font-size: 12px; }
 .stats { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-family: var(--mono); font-size: 13px; }
 .stats dt { color: var(--muted); }
 .stats dd { margin: 0; }
+.stats dd.warn { color: var(--warn); }
 .badge {
   display: inline-block;
   padding: 1px 7px;

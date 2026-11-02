@@ -1,15 +1,16 @@
 """HTTP + WebSocket API in front of the single robot hub.
 
-The point of this layer is to be a *stable seam*. Today `hub.py` shells out to
-`deebot-client`; tomorrow it can be a Java or TypeScript implementation of the same
-protocol and the browser never notices. Keep the surface small and documented.
+The point of this layer is to be a *stable seam*. The hub talks to whichever brand driver the
+registry built; adding a brand changes nothing here. Keep the surface small and documented.
 
-    GET  /api/state           current cached state + command log
+    GET  /api/state           current cached state + command log + capabilities
+    GET  /api/brands          registered brands and their model catalogues (no connection)
     GET  /api/map             decoded floorplan scene (cached; ?refresh=1 re-fetches)
     POST /api/connect         log in and open the MQTT session
     POST /api/disconnect      close it
     POST /api/stop            panic stop (always allowed, never throttled)
-    POST /api/drive/{act}     forward|backward|turnLeft|turnRight|stop
+    POST /api/drive/{act}     forward|backward|turnLeft|turnRight|stop (when supported)
+    POST /api/turn            {"direction": "left"|"right", "degrees": 90}
     POST /api/goto            {"x": -2900, "y": -5500}
     POST /api/rooms           {"rooms": [3, 7], "count": 1}
     POST /api/mode            {"mode": "vacuum" | "mop" | "vacuumAndMop"}
@@ -18,7 +19,7 @@ protocol and the browser never notices. Keep the surface small and documented.
     WS   /ws                  bidirectional: commands in, state out
 
 Only one WebSocket connection holds the *drive lease* at a time; the rest are observers.
-Two tabs both sending `forward` and `stop` is how robots hit walls.
+Two tabs both sending forward and stop is how robots hit walls.
 """
 
 from __future__ import annotations
@@ -37,12 +38,19 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .brands import register_builtin_brands
+from .config import Settings
 from .env import load_env_file
-from .hub import DRIVE_ACTS, RobotHub, Settings
+from .hub import RobotHub
+from .robot import CANONICAL_DRIVE_ACTS, RobotCommandError, UnsupportedCommand, describe_brands
 
-# Load `.env` before Settings is constructed (holder, below, reads it at import time).
+# Load .env before Settings is constructed (holder, below, reads it at import time).
 # Values from the real environment take precedence over the file.
 ENV_FILE = load_env_file()
+
+# The one place the gateway core mentions a brand package. Register the built-in plugins
+# before the holder (below) can ask the registry for a driver by name.
+register_builtin_brands()
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(levelname)-7s %(name)s: %(message)s")
 _LOGGER = logging.getLogger("api")
@@ -50,6 +58,15 @@ if ENV_FILE is not None:
     _LOGGER.debug("loaded credentials from %s", ENV_FILE)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _autoconnect_enabled() -> bool:
+    """ROBOT_AUTOCONNECT wins; ECOVACS_AUTOCONNECT keeps existing .env files working."""
+    for name in ("ROBOT_AUTOCONNECT", "ECOVACS_AUTOCONNECT"):
+        raw = os.environ.get(name)
+        if raw not in (None, ""):
+            return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return False
 
 
 class HubHolder:
@@ -80,7 +97,7 @@ holder = HubHolder()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    if os.environ.get("ECOVACS_AUTOCONNECT", "").lower() in {"1", "true", "yes"}:
+    if _autoconnect_enabled():
         try:
             await holder.get()
         except Exception as exc:  # noqa: BLE001 - do not refuse to boot
@@ -102,7 +119,9 @@ class GotoRequest(BaseModel):
 
 class RoomsRequest(BaseModel):
     rooms: list[int] = Field(min_length=1)
-    count: int = Field(default=1, ge=1, le=5)
+    # The upper bound is a robot capability (cleaning.room_count_max), checked by the hub;
+    # hard-coding 5 here would reject a brand that supports more (or wrongly accept fewer).
+    count: int = Field(default=1, ge=1)
 
 
 class ModeRequest(BaseModel):
@@ -127,6 +146,17 @@ async def api_state() -> JSONResponse:
     if holder.hub is None:
         return JSONResponse({"connected": False, "log": [], "device": {}})
     return JSONResponse(holder.hub.state)
+
+
+@app.get("/api/brands")
+async def api_brands() -> JSONResponse:
+    """Every registered brand and its model catalogue.
+
+    Read-only and connection-free: registration happens once at import time, so this
+    describes what this gateway *can* drive, not what is connected right now. A profile
+    reports its protocol label and whether it was measured on hardware.
+    """
+    return JSONResponse({"brands": describe_brands()})
 
 
 @app.get("/api/map")
@@ -168,10 +198,19 @@ async def api_stop() -> dict[str, Any]:
 
 @app.post("/api/drive/{act}")
 async def api_drive(act: str, pulses: int = 1) -> dict[str, Any]:
-    if act not in DRIVE_ACTS:
-        raise HTTPException(status_code=400, detail=f"act must be one of {sorted(DRIVE_ACTS)}")
+    if act not in CANONICAL_DRIVE_ACTS:
+        raise HTTPException(status_code=400, detail=f"act must be one of {sorted(CANONICAL_DRIVE_ACTS)}")
     hub = await holder.get()
-    await hub.drive(act, pulses)
+    if act not in hub.capabilities.motion.acts:
+        supported = sorted(hub.capabilities.motion.acts)
+        raise HTTPException(
+            status_code=400,
+            detail=f"this robot does not support {act!r} (supported: {supported})",
+        )
+    try:
+        await hub.drive(act, pulses)
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "pulses": max(1, min(pulses, 10))}
 
 
@@ -180,43 +219,70 @@ async def api_turn(req: TurnRequest) -> dict[str, Any]:
     hub = await holder.get()
     try:
         await hub.turn(req.direction, req.degrees)
-    except ValueError as exc:
+    except (ValueError, UnsupportedCommand) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "direction": req.direction, "degrees": req.degrees}
 
 
 @app.post("/api/goto")
 async def api_goto(req: GotoRequest) -> dict[str, Any]:
     hub = await holder.get()
-    await hub.goto(req.x, req.y)
+    try:
+        await hub.goto(req.x, req.y)
+    except (ValueError, UnsupportedCommand) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @app.post("/api/rooms")
 async def api_rooms(req: RoomsRequest) -> dict[str, Any]:
     hub = await holder.get()
-    await hub.clean_rooms(req.rooms, req.count)
+    try:
+        await hub.clean_rooms(req.rooms, req.count)
+    except (ValueError, UnsupportedCommand) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @app.post("/api/mode")
 async def api_mode(req: ModeRequest) -> dict[str, Any]:
     hub = await holder.get()
-    await hub.set_mode(req.mode)
+    try:
+        await hub.set_mode(req.mode)
+    except (ValueError, UnsupportedCommand) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @app.post("/api/clean")
 async def api_clean() -> dict[str, Any]:
     hub = await holder.get()
-    await hub.start_clean()
+    try:
+        await hub.start_clean()
+    except (ValueError, UnsupportedCommand) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True}
 
 
 @app.post("/api/raw")
 async def api_raw(req: RawRequest) -> dict[str, Any]:
     hub = await holder.get()
-    reply = await hub.send(req.rcp, req.body)
+    try:
+        reply = await hub.send(req.rcp, req.body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "reply": reply}
 
 
