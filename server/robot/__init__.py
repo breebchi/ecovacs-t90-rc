@@ -9,6 +9,8 @@ Contents:
 
 * ``identity``     - who the robot is; what `/api/state` calls ``device``.
 * ``capabilities`` - what it can do, as data the hub validates against and the UI renders.
+* ``automation``   - schedules, saved plans and clean traces: the read-only observation
+                     vocabulary behind the current-mission and schedules/plans panels.
 * ``events``       - the canonical event vocabulary a brand adapter feeds the hub.
 * ``commands``     - canonical command results, including the wire payload for the log.
 * ``driver``       - ``RobotDriver`` (the whole contract) plus the smaller ``RobotLink``,
@@ -39,11 +41,22 @@ SOLID at a glance:
 
 from __future__ import annotations
 
+from .automation import (
+    AutomationSnapshot,
+    CleanPlan,
+    CleanTrace,
+    MissionReadout,
+    PlanRoom,
+    RunStats,
+    Schedule,
+    TracePoint,
+)
 from .brand import BrandPlugin
 from .capabilities import (
     CANONICAL_CLEAN_TYPES,
     CANONICAL_DRIVE_ACTS,
     CANONICAL_WORK_MODES,
+    AutomationCapabilities,
     CleaningCapabilities,
     MapCapabilities,
     MotionCapabilities,
@@ -84,12 +97,16 @@ from .registry import (
 )
 
 __all__ = [
+    "AutomationCapabilities",
+    "AutomationSnapshot",
     "BrandPlugin",
     "BrandRegistry",
     "CANONICAL_CLEAN_TYPES",
     "CANONICAL_DRIVE_ACTS",
     "CANONICAL_WORK_MODES",
     "CHARGER_KIND",
+    "CleanPlan",
+    "CleanTrace",
     "CleaningCapabilities",
     "CommandResult",
     "DEFAULT_REGISTRY",
@@ -100,10 +117,12 @@ __all__ = [
     "MapCapabilities",
     "MapDescriptor",
     "MapInfoEvent",
+    "MissionReadout",
     "MapProvider",
     "ModelCatalog",
     "ModelProfile",
     "MotionCapabilities",
+    "PlanRoom",
     "Position",
     "PositionsEvent",
     "ProfileResolution",
@@ -115,10 +134,13 @@ __all__ = [
     "RobotIdentity",
     "RobotLink",
     "RoomsEvent",
+    "RunStats",
+    "Schedule",
     "StateEvent",
     "StationCapabilities",
     "StationStateEvent",
     "StatsEvent",
+    "TracePoint",
     "UnknownBrandError",
     "UnsupportedCommand",
     "WorkModeEvent",

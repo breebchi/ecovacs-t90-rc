@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 from typing import Any
 
@@ -77,6 +78,29 @@ class SimulatedLink:
         self._stats_task: asyncio.Task[Any] | None = None
         self._station_task: asyncio.Task[Any] | None = None
         self._return_task: asyncio.Task[Any] | None = None
+        #: Last state/station state emitted, so a typed read can replay it like the real robot.
+        self._robot_state = "unknown"
+        self._station_state = StationState.IDLE
+        # -- read-only mission/automation fixtures (M6) --------------------------------
+        #: `getWorkState.data.robotState.trigger` of the current/last run: "app" normally,
+        #: "schedule" for the first run when ECOVACS_SIM_MISSION_SOURCE=schedule (a demo
+        #: affordance so the schedules source badge can be exercised).
+        self._run_trigger = "app"
+        self._schedule_trigger_pending = (
+            os.environ.get("ECOVACS_SIM_MISSION_SOURCE", "").strip().lower() == "schedule"
+        )
+        #: A fresh "sim-<n>" clean id per simulated run, so the hub resets the mission.
+        self._run_index = 0
+        self._trace_clean_id: str | None = None
+        self._trace_tid = "sim-trace-1"
+        #: The complete deterministic path of the current run and how much has been revealed.
+        self._trace_path: list[tuple[int, int, bool]] = []
+        self._trace_revealed = 0
+        #: Last-run `getStats` identity/values (the gateway adopts this after a restart).
+        self._run_start_epoch: float | None = None
+        self._run_area = 0.0
+        self._run_time_s = 0
+        self._run_type = ""
         # Static identity: a simulated robot knows who it is before it starts.
         self.device_class: str | None = "twunby"
         self.device_info: dict[str, Any] = {
@@ -110,6 +134,10 @@ class SimulatedLink:
         self._task = self._stats_task = self._station_task = self._return_task = None
 
     async def _emit(self, event: Any) -> None:
+        if isinstance(event, StateEvent):
+            self._robot_state = event.state
+        elif isinstance(event, StationEvent):
+            self._station_state = event.state
         for callback in self._subs.get(type(event), []):
             await callback(event)
 
@@ -162,7 +190,18 @@ class SimulatedLink:
                 await asyncio.sleep(self.STATS_TICK_S)
                 area = round(area + 2.5, 1)
                 seconds += 60
+                self._run_area = area
+                self._run_time_s = seconds
+                self._run_type = clean_type
                 await self._emit(StatsEvent(area=area, time=seconds, type=clean_type))
+                # The simulated trace grows in chunks while the clean runs (the real robot
+                # grows `totalCount` live; docs leave the exact cadence unverified) and the
+                # pose follows the revealed path, like a real robot pushing getPos.
+                self._grow_trace()
+                if self._trace_revealed:
+                    x, y, _ = self._trace_path[self._trace_revealed - 1]
+                    self._x, self._y = float(x), float(y)
+                    await self._emit_positions()
         finally:
             if self._stats_task is asyncio.current_task():
                 self._stats_task = None
@@ -246,6 +285,54 @@ class SimulatedLink:
                 self._heading = (self._heading + sign * self._turn_deg_s * dt) % 360
             await self._emit_positions()
 
+    # -- mission fixtures (read-only get* replies) ---------------------------------------
+    def _station_state_name(self) -> str:
+        return {
+            StationState.IDLE: "idle",
+            StationState.EMPTYING_DUSTBIN: "emptying",
+            StationState.WASHING_MOP: "washing",
+            StationState.DRYING_MOP: "drying",
+        }.get(self._station_state, "idle")
+
+    def _begin_run_trace(self, rooms: list[int], clean_type: str = "") -> None:
+        """Start a new run: fresh clean id, trigger, stats identity and a clean path."""
+        self._run_index += 1
+        self._trace_clean_id = f"sim-{self._run_index}"
+        self._run_start_epoch = time.time()
+        self._run_area = 0.0
+        self._run_time_s = 0
+        self._run_type = clean_type
+        if self._schedule_trigger_pending:
+            self._run_trigger = "schedule"
+            self._schedule_trigger_pending = False
+        else:
+            self._run_trigger = "app"
+        start = (int(self._x), int(self._y))
+        self._trace_path = simmaps.trace_path(start, rooms)
+        self._trace_revealed = min(len(self._trace_path), simmaps.SIM_TRACE_POINTS_PER_TICK)
+
+    def _grow_trace(self) -> None:
+        """Reveal one chunk of the path per stats tick, bounded by `SIM_TRACE_MAX_POINTS`.
+
+        Once the path is exhausted the count keeps growing with repeated last points (the
+        overlay is complete) until the cap; a long-running demo/test therefore cannot make
+        `/api/trace` unbounded. The stats ticker is unaffected.
+        """
+        if not self._trace_path:
+            return
+        per_tick = simmaps.SIM_TRACE_POINTS_PER_TICK
+        if self._trace_revealed >= len(self._trace_path):
+            if len(self._trace_path) >= simmaps.SIM_TRACE_MAX_POINTS:
+                return  # hit the cap: freeze geometry and total count
+            # Frozen geometry, growing count: the overlay is complete but the run continues.
+            self._trace_path.extend(
+                [self._trace_path[-1]]
+                * min(per_tick, simmaps.SIM_TRACE_MAX_POINTS - len(self._trace_path))
+            )
+        self._trace_revealed = min(
+            len(self._trace_path), self._trace_revealed + per_tick
+        )
+
     def on(self, event_type: type, callback: Any) -> Any:
         handlers = self._subs.setdefault(event_type, [])
         handlers.append(callback)
@@ -255,8 +342,21 @@ class SimulatedLink:
 
         return unsubscribe
 
-    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
+    async def send_typed(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        """A typed read: answer AND publish the event the real SDK would emit for the reply."""
         await asyncio.sleep(0.03)
+        if rcp == "getPos":
+            await self._emit_positions()
+            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
+        if rcp == "getWorkState":
+            # The T90's OnWorkState handler maps idle/idle to a station event only.
+            if not (
+                self._robot_state == "idle"
+                and self._station_state == StationState.IDLE
+            ):
+                await self._emit(StateEvent(self._robot_state))
+            await self._emit(StationEvent(self._station_state))
+            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         if rcp == "getCachedMapInfo":
             return simmaps.cached_map_info_reply()
         if rcp == "getMapInfo_V2":
@@ -264,8 +364,6 @@ class SimulatedLink:
         if rcp == "getMapSet_V2":
             set_type = str((body or {}).get("type", "ar")) if isinstance(body, dict) else "ar"
             return simmaps.map_set_reply(set_type)
-        if rcp == "getMapTrace":
-            return simmaps.map_trace_reply()
         return await self.send(rcp, body)
 
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
@@ -300,6 +398,7 @@ class SimulatedLink:
                 # A manual pulse or a return must not resurrect itself on top of a clean.
                 self._cancel_return()
                 self._moving = None
+                trace_rooms: list[int] = []
                 if clean_type == "mapPoint":
                     try:
                         x_str, y_str = str(content.get("value", "0,0")).split(",")
@@ -312,11 +411,18 @@ class SimulatedLink:
                     # the UI/smoke test can see which room was cleaned first. A real robot
                     # drives and cleans every polygon; do not model a cleaning path.
                     rooms = simmaps.parse_free_clean_rooms(str(content.get("value", "")))
+                    trace_rooms = list(rooms)
                     if rooms:
                         self._x, self._y = (
                             float(value) for value in simmaps.SIM_ROOM_CENTRES[rooms[0]]
                         )
                         await self._emit_positions()
+                else:
+                    # Auto clean: the fixture plan 9001 defines the room order.
+                    trace_rooms = list(simmaps.SIM_PLAN_DAILY_ROOMS)
+                # The mission fixture: trigger + a fresh clean id + a trace that grows while
+                # the (simulated) clean runs. A manual pulse or return never starts one.
+                self._begin_run_trace(trace_rooms, clean_type or "auto")
                 # Every clean type is observable as cleaning + a growing stats stream.
                 await self._emit(StateEvent("cleaning"))
                 self._start_stats(clean_type or "auto")
@@ -352,7 +458,43 @@ class SimulatedLink:
             if mode is not None:
                 await self._emit(WorkModeEvent(mode))
             return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
-        if rcp in {"getPos", "getBattery", "getCachedMapInfo", "getWorkState", "getChargeState"}:
+        if rcp == "getWorkState":
+            # Raw read: the mission trigger lives here. (The typed path below keeps replaying
+            # the robot/station events, exactly like the real profile's handler.)
+            return simmaps.work_state_reply(
+                self._run_trigger,
+                self._robot_state,
+                self._station_state_name(),
+            )
+        if rcp == "getSched_V2":
+            return simmaps.sched_reply()
+        if rcp == "getTimeZone":
+            return simmaps.timezone_reply()
+        if rcp == "getStats":
+            return simmaps.run_stats_reply(
+                area=self._run_area,
+                time_s=self._run_time_s,
+                start=self._run_start_epoch,
+                clean_id=self._trace_clean_id,
+                clean_type=self._run_type,
+            )
+        if rcp == "getQuickCommand":
+            return simmaps.quick_command_reply()
+        if rcp == "getMapTrace":
+            args = body if isinstance(body, dict) else {}
+            try:
+                start = max(0, int(args.get("traceStart") or 0))
+                page_size = max(1, int(args.get("pointCount") or 200))
+            except (TypeError, ValueError):
+                start, page_size = 0, 200
+            return simmaps.trace_reply(
+                clean_id=self._trace_clean_id,
+                trace_id=self._trace_tid if self._trace_clean_id else None,
+                points=self._trace_path[: self._trace_revealed],
+                start=start,
+                page_size=page_size,
+            )
+        if rcp in {"getPos", "getBattery", "getCachedMapInfo", "getChargeState"}:
             return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
 

@@ -27,8 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from server.config import Settings
 from server.robot import (
+    AutomationSnapshot,
+    CleanTrace,
     CommandResult,
     MapDescriptor,
+    MissionReadout,
     ModelProfile,
     RobotCapabilities,
     RobotCommandError,
@@ -180,6 +183,26 @@ class FakeDriver:
         self.unsupported_methods: set[str] = set()
         self.enforce_capabilities = False
         self.delay_s = 0.0
+        #: How often the hub's motion tracker has asked for a live read.
+        self.refreshes = 0
+        #: Optional coroutine run by `refresh_state()`; tests use it to publish poses as if
+        #: the link had answered the read (the fake has no wire, so this *is* the live pose).
+        self.refresh_handler: Callable[[], Awaitable[None]] | None = None
+        # -- M6 read-only reads (never commands) ---------------------------------------
+        #: The snapshot `read_automation()` answers with; tests replace it per scenario.
+        self.automation = AutomationSnapshot()
+        #: The readout `read_mission()` answers with.
+        self.mission = MissionReadout()
+        #: Optional callable building the readout per call (receives the previous trace).
+        self.mission_read_handler: (
+            Callable[[CleanTrace | None], MissionReadout] | None
+        ) = None
+        #: Read methods the hub invoked, in order (read-only observation, no commands).
+        self.reads: list[str] = []
+        #: The `previous_trace` argument of every `read_mission()` call.
+        self.mission_previous_traces: list[CleanTrace | None] = []
+        self.automation_reads = 0
+        self.mission_reads = 0
 
     # -- lifecycle -----------------------------------------------------------------
     async def start(self) -> None:
@@ -190,6 +213,37 @@ class FakeDriver:
     async def stop(self) -> None:
         self.stopped = True
         self.started = False
+
+    async def refresh_state(self) -> None:
+        """No link to read: count the poll and let a test publish the live pose."""
+        self.refreshes += 1
+        self.reads.append("refresh_state")
+        if self.refresh_handler is not None:
+            await self.refresh_handler()
+
+    # -- read-only automation / mission reads (M6) ---------------------------------
+    async def read_automation(self) -> AutomationSnapshot:
+        """Record the read and answer the configured snapshot (no wire, no command)."""
+        self.automation_reads += 1
+        self.reads.append("read_automation")
+        if "read_automation" in self.fail_methods:
+            raise RobotCommandError("fake read_automation link failure")
+        if "read_automation" in self.unsupported_methods:
+            raise UnsupportedCommand("fake read_automation is unsupported")
+        return self.automation
+
+    async def read_mission(self, previous_trace: CleanTrace | None = None) -> MissionReadout:
+        """Record the read and answer the configured readout (no wire, no command)."""
+        self.mission_reads += 1
+        self.reads.append("read_mission")
+        self.mission_previous_traces.append(previous_trace)
+        if "read_mission" in self.fail_methods:
+            raise RobotCommandError("fake read_mission link failure")
+        if "read_mission" in self.unsupported_methods:
+            raise UnsupportedCommand("fake read_mission is unsupported")
+        if self.mission_read_handler is not None:
+            return self.mission_read_handler(previous_trace)
+        return self.mission
 
     # -- inspection helpers --------------------------------------------------------
     def calls(self, method: str) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
@@ -505,7 +559,7 @@ class FakeBrandPlugin:
 class FakeRobotLink:
     """In-memory `RobotLink`: records sent RCPs, answers from tables, emits fake events.
 
-    `responses` / `map_responses` map an RCP to a reply dict or a callable taking the body.
+    `responses` / `typed_responses` map an RCP to a reply dict or a callable taking the body.
     Events emitted before `start()` are buffered and replayed when it runs, mirroring the
     contract that `on` must be safe to call before the link is connected.
     """
@@ -532,9 +586,9 @@ class FakeRobotLink:
             }
         )
         self.sent: list[tuple[str, Any]] = []
-        self.sent_map: list[tuple[str, Any]] = []
+        self.sent_typed: list[tuple[str, Any]] = []
         self.responses: dict[str, Any] = {}
-        self.map_responses: dict[str, Any] = {}
+        self.typed_responses: dict[str, Any] = {}
         self.errors: dict[str, Exception] = {}
         self.default_reply: dict[str, Any] = {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
         self.start_error: Exception | None = None
@@ -562,9 +616,9 @@ class FakeRobotLink:
         self.sent.append((rcp, body))
         return await self._reply(self.responses, rcp, body)
 
-    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
-        self.sent_map.append((rcp, body))
-        return await self._reply(self.map_responses, rcp, body)
+    async def send_typed(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        self.sent_typed.append((rcp, body))
+        return await self._reply(self.typed_responses, rcp, body)
 
     async def _reply(
         self, table: Mapping[str, Any], rcp: str, body: Any

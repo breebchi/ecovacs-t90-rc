@@ -22,11 +22,18 @@ class; `identity`/`capabilities`/`map_provider` are authoritative after `start()
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import replace
 from typing import Any, Sequence
 
 from server.config import Settings
+from server.robot.automation import (
+    AutomationSnapshot,
+    CleanTrace,
+    MissionReadout,
+    RunStats,
+)
 from server.robot.capabilities import CANONICAL_DRIVE_ACTS, RobotCapabilities
 from server.robot.commands import CommandResult, RobotCommandError, UnsupportedCommand
 from server.robot.driver import MapProvider, RobotLink
@@ -34,6 +41,18 @@ from server.robot.events import EventSource
 from server.robot.identity import RobotIdentity
 from server.robot.models import ModelProfile, ProfileResolution
 
+from .automation import (
+    MAX_TRACE_PAGES,
+    TRACE_PAGE_SIZE,
+    build_trace,
+    can_append,
+    parse_plans,
+    parse_run_stats,
+    parse_schedules,
+    parse_timezone,
+    parse_trace_page,
+    parse_trigger,
+)
 from .config import EcovacsSettings
 from .events import EventBus
 from .link import CloudLink
@@ -141,6 +160,184 @@ class EcovacsDriver:
         self._events.detach()
         if self._link is not None:
             await self._link.stop()
+
+    # -- live state ------------------------------------------------------------------
+    async def refresh_state(self) -> None:
+        """Read pose + work state through typed commands so both become canonical events.
+
+        The T90 does not push anything after a manual pulse: the RCP is acknowledged at once
+        and the robot then drives for several seconds without a `getPos`/`onWorkState`
+        publish. Reading the pose through `CustomCommand` is not enough either — that path
+        returns the raw reply without notifying the event bus. `send_typed` runs the
+        deebot-client command classes, so the reply is published as `PositionsEvent` (pose +
+        charger) and `StateEvent`/`StationEvent` exactly like a push would be.
+
+        The pose read is the one the motion tracker cannot do without: if `getPos` fails the
+        whole call raises, so the tracker counts a failed refresh instead of "settling" on a
+        stale pose. The work-state read is best effort (it only refines the displayed state),
+        so a failure of `getWorkState` alone is logged and does not hide a valid pose.
+        """
+        link = self._require_link()
+        pose_reply, state_reply = await asyncio.gather(
+            link.send_typed("getPos"),
+            link.send_typed("getWorkState"),
+            return_exceptions=True,
+        )
+        if isinstance(pose_reply, BaseException):
+            raise RobotCommandError(
+                "refresh_state failed (getPos): "
+                f"{type(pose_reply).__name__}: {pose_reply}"
+            )
+        if isinstance(state_reply, BaseException):
+            _LOGGER.debug("refresh_state getWorkState failed: %s", state_reply)
+
+    # -- read-only automation / mission reads ----------------------------------------
+    async def read_automation(self) -> AutomationSnapshot:
+        """Read the saved plans and scheduled runs (no state-changing command is sent).
+
+        `getQuickCommand` (plans) and `getSched_V2` (schedules) are the read-only RCPs
+        measured on the T90; each is fetched only when its capability is declared.
+        `getTimeZone` reports the robot/account timezone (`data.code` is an IANA id) which is
+        the zone schedule hour/minute are expressed in. It is best effort: an older firmware
+        that rejects it leaves `timezone=None` and the hub falls back to the server timezone.
+
+        Raises `UnsupportedCommand` when the profile declares no automation capability and
+        `RobotCommandError` when the link or the firmware refuses a plans/schedules read.
+        """
+        capabilities = self._capabilities.automation
+        if not capabilities.plans and not capabilities.schedules:
+            raise UnsupportedCommand(
+                f"{self._model.profile.label} does not support reading schedules and plans"
+            )
+        schedules = ()
+        plans = ()
+        if capabilities.schedules:
+            schedules = parse_schedules(await self._read("getSched_V2", {"type": 1}))
+        if capabilities.plans:
+            plans = parse_plans(await self._read("getQuickCommand", {"type": "1"}))
+        timezone = await self._read_timezone()
+        return AutomationSnapshot(plans=plans, schedules=schedules, timezone=timezone)
+
+    async def _read_timezone(self) -> str | None:
+        """`getTimeZone` -> IANA zone; optional, so a firmware rejection is not fatal."""
+        try:
+            reply = await self._read("getTimeZone")
+        except RobotCommandError:
+            _LOGGER.debug("getTimeZone is not supported by this firmware", exc_info=True)
+            return None
+        return parse_timezone(reply)
+
+    async def read_mission(self, previous_trace: CleanTrace | None = None) -> MissionReadout:
+        """Read the robot-reported run trigger and the cleaned path (view-only).
+
+        The trace is read **incrementally**: page 1 always tells us `clean_id` and
+        `totalCount`; when `previous_trace` is the same run (same clean id, growing or
+        unchanged total) only the pages after its last point are fetched and appended, so a
+        5 s poll of a long trace costs one page instead of ~23. A changed clean id or a
+        shrunken total forces a full re-read from point 0.
+
+        `getWorkState` is read *raw* (not through a typed command) so this poll publishes no
+        canonical events; the hub caches the snapshot instead.
+        """
+        if not self._capabilities.automation.trace:
+            raise UnsupportedCommand(
+                f"{self._model.profile.label} does not support reading the clean trace"
+            )
+        trigger_reply = await self._read("getWorkState")
+        trigger = parse_trigger(trigger_reply)
+        stats = await self._read_run_stats()
+        trace = await self._read_trace(previous_trace)
+        return MissionReadout(trigger=trigger, trace=trace, stats=stats)
+
+    async def _read_run_stats(self) -> RunStats | None:
+        """Raw `getStats` (run start/cid/area/time); best effort, read-only `get*` only.
+
+        Needed to adopt the previous run when the gateway starts while the robot is idle: the
+        canonical `StatsEvent` the vendor SDK pushes has no run identity, while the raw reply
+        still carries `start`/`cid` for the last completed run.
+        """
+        try:
+            reply = await self._read("getStats")
+        except RobotCommandError:
+            _LOGGER.debug("getStats is not supported by this firmware", exc_info=True)
+            return None
+        return parse_run_stats(reply)
+
+    async def _read_trace(self, previous: CleanTrace | None) -> CleanTrace:
+        """Page `getMapTrace` into one merged `CleanTrace` (see `read_mission`)."""
+        first = parse_trace_page(await self._read("getMapTrace", self._trace_body(0)))
+        total = int(first["total_count"])
+        page_size = int(first["page_size"]) or TRACE_PAGE_SIZE
+        if can_append(previous, first):
+            if total <= len(previous.points or ()):
+                # Nothing new: keep the decoded points, refresh the metadata. (A cached
+                # trace from an older build could have more points than its total; trim so
+                # `total_count` is always >= len(points).)
+                return CleanTrace(
+                    mid=first["mid"],
+                    clean_id=first["clean_id"],
+                    trace_id=first["trace_id"],
+                    total_count=total,
+                    points=tuple(previous.points[:total]),
+                )
+            points = list(previous.points)
+            start = int(previous.total_count)
+            pages: list[dict[str, Any]] = []
+            # The robot can grow the trace while we page it: a fetched page may report a
+            # larger totalCount than page 1 did. Use the largest total seen so the merged
+            # trace never has more points than its reported total.
+            while start < total and len(pages) < MAX_TRACE_PAGES:
+                page = parse_trace_page(
+                    await self._read("getMapTrace", self._trace_body(start))
+                )
+                pages.append(page)
+                total = max(total, int(page["total_count"]))
+                start += page_size
+            for page in pages:
+                points.extend(page["points"])
+            return CleanTrace(
+                mid=first["mid"],
+                clean_id=first["clean_id"],
+                trace_id=first["trace_id"],
+                total_count=total,
+                points=tuple(points),
+            )
+        pages = []
+        start = int(first["trace_start"]) + page_size
+        while start < total and len(pages) < MAX_TRACE_PAGES:
+            page = parse_trace_page(
+                await self._read("getMapTrace", self._trace_body(start))
+            )
+            pages.append(page)
+            total = max(total, int(page["total_count"]))
+            start += page_size
+        if len(pages) >= MAX_TRACE_PAGES:
+            _LOGGER.warning(
+                "getMapTrace has %d points; stopped paginating after %d pages",
+                total,
+                MAX_TRACE_PAGES,
+            )
+        return build_trace(first, pages, total_count=total)
+
+    @staticmethod
+    def _trace_body(start: int) -> dict[str, Any]:
+        return {"pointCount": TRACE_PAGE_SIZE, "traceStart": int(start)}
+
+    async def _read(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        """Send one read-only RCP and reject a firmware error with `RobotCommandError`."""
+        link = self._require_link()
+        try:
+            reply = await link.send(rcp, body)
+        except Exception as exc:
+            raise RobotCommandError(
+                f"{rcp} failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        code = reply_code(reply)
+        if code not in (0, None):
+            raise RobotCommandError(
+                f"{rcp}: code {code} {reply_message(reply)}".strip()
+            )
+        return dict(reply) if isinstance(reply, dict) else {}
 
     # -- drive -----------------------------------------------------------------------
     async def move(self, act: str, *, heading: int | None = None) -> CommandResult:

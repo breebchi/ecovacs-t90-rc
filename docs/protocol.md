@@ -215,17 +215,87 @@ So: `1,3;1,7` means "room 3 once, then room 7 once".
 | map list | `getCachedMapInfo` | — | gives `data.info[]` with `mid`, `using`, `angle`; room names are in `getMapSet_V2` |
 | map info | `getMapInfo_V2` | `{"mid":"<mid>","type":"0"}` | **V2**; `type` is required (`20011` without it). Base64+zstd JSON of **vector layers in millimetres** — no bitmap |
 | room set | `getMapSet_V2` | `{"mid":"<mid>","type":"ar"}` | **V2**; `ar` = rooms, also `vw`/`mw` = virtual walls / no-mop zones. Base64+zstd JSON of room records, no polygons |
-| clean trace | `getMapTrace` | `{"pointCount":200,"traceStart":0}` | base64+zstd 5-byte points; not the floorplan |
-| work state (robot + station) | `getWorkState` | — | ✅ answers on the T90 (read-only probe, docked: `robotState`/`stationState` = `idle`/`idle`); 📖 wired in the `twunby` profile. The `onWorkState` **push** is still ❓ (none observed while docked) |
+| clean trace | `getMapTrace` | `{"pointCount":200,"traceStart":N}` | paginated 5-byte path records; base64+LZMA on the T90 (the decoder also takes zstd); raw x/y are **10 mm units** (×10 = millimetres); `totalCount` is authoritative; empty `traceValue` = no run |
+| work state (robot + station) | `getWorkState` | — | ✅ answers on the T90 (read-only probe, docked: `robotState`/`stationState` = `idle`/`idle`); `data.robotState.trigger` = `"schedule"` / `"app"` is the **run source** (M6). 📖 wired in the `twunby` profile. The `onWorkState` **push** is still ❓ (none observed while docked) |
 | station state only | `getStationState` | — | ✅ **answers on the T90** (`state`, `content.type`, `content.motionState`, `content.error`, `handEmpty`) even though the `twunby` profile does not wire it; the gateway does not use it |
 | clean stats | `getStats` | — | ✅ answers on the T90: `area` in **m²**, `time` in **seconds** (measured 14 m² / 1260 s = 21 min), `type` `""` while docked. The `onStats` push is still ❓ |
 | error | `getError` | — | ✅ answers on the T90 (`{"code":[]}` = no error); `ErrorEvent(code, description)` via the library's error-code table |
+| schedules | `getSched_V2` | `{"type": 1}` | ✅ read-only (M6): `data` is a JSON **array** of schedule objects; the plan is referenced from `content.jsonStr`; `repeat` is a Sunday-first 7-char bitmap; `hour`/`minute` are robot-local |
+| saved plans | `getQuickCommand` | `{"type": "1"}` | ✅ read-only (M6): `data` is an array of map groups (`{"array": [...], "mid"}`); each plan's `content` is a `;`-separated ordered room list |
+| robot timezone | `getTimeZone` | — | ✅ read-only (M6): `data.code` is an IANA zone id (`data.tzm` = minutes offset); schedule times are local to it |
+| do not disturb | `getBlock` | — | ✅ read-only: `{"enable":0,"start":"20:0","end":"8:0"}` — a **DND window**, not a cleaning schedule |
 | old map endpoints | `getMajorMap`, `getMapSubSet`, `getMapImage` | | ❌ `20003` on T90 |
 | minor map | `getMinorMap` | `{"mid":"<mid>","type":"ol","pieceIndex":0}` | ❌ `20005 get minor map fail`; no major/minor capability in the T90 profile |
 
 The V1 map endpoints return `rcp not support` on this generation — anything that renders a map
 must go through the `_V2` family. The floorplan is vector data; see
 [`map-format.md`](map-format.md) for every field and the decoder.
+
+#### Automation and mission reads (M6): schedules, saved plans, cleaned path
+
+Measured read-only on a T90 PRO OMNI, fw 1.103.0, 2026-11-03 (robot idle/docked): 35 `get*`
+requests in one MQTT session, all `code 0`. Every call below is a **read**: the gateway only
+ever sends it from its two poll loops or a read-only HTTP GET, never as a command. The schedule
+screen needs no `getBlock`/`getSched` guesswork — those names do not work on this firmware
+(`getSched`, `getSchedule*`, `getCleanInfo*`, `getCleanState*`, `getCleanPlan*` → `20003 rcp not
+support`; do not add them).
+
+**`getSched_V2` `{"type": 1}`** — `data` is a JSON array of schedule objects:
+
+```json
+{"content": {"jsonStr": "{\"content\":{\"entrust\":0,\"name\":\"<plan name>\",\"type\":\"qcClean\",\"value\":\"<qcid>\"},\"router\":\"plan\"}", "name": "clean"},
+ "enable": 1, "hour": 9, "minute": 30, "index": 0, "mid": "<mid>", "mapNickName": "<map>",
+ "repeat": "0111110", "sid": "<sid>", "state": 0, "supportBatchDel": 1, "trigger": "app"}
+```
+
+- `repeat` is a 7-character bitmap, **index 0 = Sunday** (`"0111110"` = Mon–Fri,
+  `"0000000"` = no day selected / one-off); `enable` 0/1 pauses the schedule; `hour`/`minute`
+  are wall-clock in the robot timezone (verified: a scheduled run started ~2 m 23 s after its
+  schedule's nominal minute).
+- `content.jsonStr` is a JSON **string**; `content.type = "qcClean"` + `content.value = <qcid>`
+  is the saved plan it runs, and `content.name` repeats the plan name. `trigger` here is the
+  source that created/last edited the schedule (not the run source). `state`, `index` and
+  `supportBatchDel` have unknown semantics — pass through.
+
+**`getQuickCommand` `{"type": "1"}`** — `data` is an array of map groups
+`{"array": [plan, …], "mid": "<mid>", "supportBatchDel": 1, "sort": ""}`. A plan is
+`{"qcid", "name", "content", "icon", "mid", "fromAiRecommend", "state", "type"}`, and its
+`content` is `;`-separated room entries, each `,`-separated: `f1` is the **room id** (matches
+`getMapSet_V2`), `f3` the repeat count, and the entry order is the **plan order**. Fields
+`f0`, `f2`, `f4`–`f8` are opaque per-plan settings (values observed, labels not proven);
+preserve the raw fields, do not invent meanings.
+
+**`getWorkState`** — `data.robotState.trigger` (`"schedule"` / `"app"`) reports why the
+current/last run started; `data.stationState.trigger` is independent and must not be
+conflated. No supported RCP returns a plan id for an app-started run, so schedule→plan
+attribution comes from the schedule content (see [`findings.md`](findings.md) E15).
+
+**`getTimeZone`** — `data.code` is the robot's IANA zone (e.g. `Europe/Berlin`), `data.tzm`
+the UTC offset in minutes; schedule/DND hour-minute values are local to it. Field-name caveat:
+the zone id lives in `data.code`, not `data.timezone`.
+
+**`getMapTrace` `{"pointCount": 200, "traceStart": N}`** — one page of the cleaned path:
+`{"cleanId", "mid", "tid", "totalCount", "traceStart", "pointCount", "traceValue"}`.
+`pointCount` in the reply echoes the **requested** page size (the last page can be shorter);
+`totalCount` is authoritative (constant across the pages of one trace). Page with
+`traceStart += pageSize` until `traceStart >= totalCount`. `traceValue` is base64 of packed
+5-byte little-endian records (`int16 x, int16 y, flags`; `flags & 0x80` = pen-up); on this
+firmware it is **LZMA**, not zstd (map info/set are zstd), and the raw `int16` values are
+**10 mm units** (centimetres) — multiply by 10 for the millimetre map frame. `cleanId` equals
+`getStats.cid`. A non-empty real trace was measured: **4549 points / 23 pages**, still
+readable while idle (**the trace outlives the run**), and `totalCount` can keep growing while
+a run is in progress, so re-check it after paging. Empty `traceValue` is a valid “no run”
+reply.
+
+**`getBlock`** is Do-Not-Disturb (`{"enable", "start": "20:0", "end": "8:0"}`, `H:M` local
+time), not a cleaning schedule.
+
+**`getStats` as run identity (M6).** `getStats` already existed as an M5 read; M6 additionally
+reads it raw in the mission poller because its `start` (epoch seconds) and `cid` are the only
+authoritative run identity available while the robot is idle. That is what lets a gateway
+started after the run adopt the finished run as a last-run summary (see
+[`mission-view-plan.md`](mission-view-plan.md) §5.5). It remains a read-only `get*` call; its
+`area`/`time` fields feed the mission stats and its `start`/`cid` the session identity.
 
 #### Activity events: work state, station, stats, errors
 

@@ -58,6 +58,48 @@
   </div>
 </section>
 
+<!-- ---------------- current mission (view-only) ---------------- -->
+<section class="panel mission-panel" id="mission-panel" aria-label="Current mission" data-active="false">
+  <div class="mission-head">
+    <h2>Current mission</h2>
+    <span class="mission-title" id="mission-title">No mission yet</span>
+    <span class="badge mission-source" id="mission-source">Not reported</span>
+    <span class="grow"></span>
+    <span class="mission-readout">
+      <span class="key">started</span>
+      <span class="val" id="mission-started">—</span>
+    </span>
+    <span class="mission-readout">
+      <span class="key">elapsed</span>
+      <span class="val" id="mission-elapsed">—</span>
+    </span>
+  </div>
+  <div class="mission-empty" id="mission-empty">No mission yet — start a clean to see its plan here.</div>
+  <div class="mission-body" id="mission-body" hidden>
+    <div class="mission-grid">
+      <article class="mission-card">
+        <div class="mission-card-head">
+          <span class="mission-card-label">Plan progress</span>
+          <span class="mission-stats" id="mission-stats">—</span>
+        </div>
+        <div class="mission-progress" id="mission-progress" role="progressbar" aria-label="mission room progress">
+          <div class="mission-progress-bar" id="mission-progress-bar"></div>
+        </div>
+        <ul class="mission-rooms" id="mission-rooms"></ul>
+        <div class="mission-current-room" id="mission-current-room">current room —</div>
+        <canvas class="mission-curve" id="mission-curve" width="480" height="64" title="cleaned area (m²) and cleaning minutes over the session"></canvas>
+      </article>
+      <article class="mission-card">
+        <div class="mission-card-head">
+          <span class="mission-card-label">Session timeline</span>
+          <span class="sub" id="mission-timeline-note"></span>
+        </div>
+        <ul class="mission-timeline" id="mission-timeline"></ul>
+      </article>
+    </div>
+  </div>
+</section>
+
 <!-- ---------------- map ---------------- -->
 <section class="panel map-panel">
   <div class="map-head">
@@ -68,6 +110,11 @@
       <button type="button" id="map-mode-point" class="map-mode-btn is-active" data-map-mode="point" aria-pressed="true" title="click the map to select a point target">Point</button>
       <button type="button" id="map-mode-room" class="map-mode-btn" data-map-mode="room" aria-pressed="false" title="tap room polygons to add or remove them">Room</button>
     </div>
+    <label class="trace-toggle" title="Draw the cleaned path from getMapTrace over the floorplan. Read-only — no robot command.">
+      <input type="checkbox" id="trace-overlay">
+      Cleaned path
+    </label>
+    <span class="sub" id="trace-status"></span>
     <span class="grow"></span>
     <button id="btn-charge" disabled title="take control first">Return to station</button>
     <button id="btn-map-reload" disabled title="re-fetch the floorplan from the robot">Reload map</button>
@@ -129,8 +176,36 @@
     count below (per selected room) and the robot's <em>current</em> work mode, shown in the
     confirmation. <strong>Dry run</strong> prints the payload instead of sending it. The
     blue house is the charging station; <strong>Return to station</strong> sends
-    <code>charge {"act":"go"}</code>.
+    <code>charge {"act":"go"}</code>. <strong>Cleaned path</strong> draws the trail from
+    <code>getMapTrace</code> that the robot reports for the current (or last) run — also
+    read-only.
   </p>
+</section>
+
+<!-- ---------------- schedules & plans (view-only) ---------------- -->
+<section class="panel schedule-panel" id="schedule-panel" aria-label="Schedules and saved plans">
+  <div class="schedule-head">
+    <h2>Schedules &amp; plans</h2>
+    <span class="sub" id="schedule-count">—</span>
+    <span class="grow"></span>
+    <span class="schedule-next" id="schedule-next">next —</span>
+  </div>
+  <div class="schedule-note" id="schedule-note" hidden></div>
+  <div class="schedule-grid">
+    <article class="schedule-card">
+      <div class="schedule-card-head">
+        <span class="schedule-card-label">Scheduled tasks</span>
+      </div>
+      <ul class="schedule-list" id="schedule-list"></ul>
+    </article>
+    <article class="schedule-card">
+      <div class="schedule-card-head">
+        <span class="schedule-card-label">Saved plans</span>
+        <span class="sub">ordered rooms</span>
+      </div>
+      <ul class="plan-list" id="plan-list"></ul>
+    </article>
+  </div>
 </section>
 
 <div class="grid">

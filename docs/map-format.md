@@ -4,6 +4,11 @@ Measured **2026-11-02**, firmware **1.103.0**, class `twunby`, `deebot-client` 1
 This is the M1 answer to the map questions: what the four V2 map RCPs actually return, what
 is compressed, and what a renderer can and cannot get from them.
 
+> **Update 2026-11-03 (M6):** §5 now documents a **non-empty** trace measured on the robot
+> (4,549 points, paginated, decoded). That capture corrected two claims in §5: the trace
+> payload is LZMA (not zstd) on this firmware and its raw int16 coordinates are **10 mm units**
+> (not millimetres). The map payloads themselves are unchanged (still zstd, still mm).
+
 Reproduce it with:
 
 ```bash
@@ -401,30 +406,52 @@ above was accepted. The reply is a page, and `totalCount` says how many points e
 | `tid` | string | `"1659912408"` | trace/run id; unknown exact scope |
 | `totalCount` | int | `0` | total points in the trace. **Use this, not `pointCount`** |
 | `traceStart` | int | `0` | offset of this page |
-| `traceValue` | string | `""` | base64 of a zstd frame; empty when there is no trace |
+| `traceValue` | string | `""` | base64 of a compressed page — **LZMA** on the measured real trace, zstd for the map payloads; empty when there is no trace |
 
 The empty trace is valid and expected while the robot is docked with no current/recent run:
 `totalCount: 0`, `traceValue: ""` (not `null`).
 
 ### Non-empty trace encoding
 
-From deebot-client `src/map/points.rs`: `traceValue` is base64 + zstd of packed 5-byte
-records, little-endian:
+> Updated **2026-11-03** (M6) with the first non-empty real trace. The layout below was
+> originally checked synthetically because the live trace was empty; the real trace now
+> confirms it **and corrects two earlier claims** — the raw coordinates are 10 mm units (not
+> millimetres), and this firmware compresses the trace with LZMA (not zstd).
+
+From deebot-client `src/map/points.rs`: `traceValue` is base64 of packed 5-byte records,
+little-endian:
 
 | offset | type | meaning |
 |---:|---|---|
-| 0–1 | `int16` LE | `x`, millimetres |
-| 2–3 | `int16` LE | `y`, millimetres |
+| 0–1 | `int16` LE | `x`, **10 mm units** (centimetres); ×10 = millimetres |
+| 2–3 | `int16` LE | `y`, **10 mm units** (centimetres); ×10 = millimetres |
 | 4 | `uint8` | flags. Bit 7 (`0x80`) set = **pen up** / disconnected; the other seven bits are unknown |
 
 So a trace point is `struct.pack("<hhB", x, y, flags)` (or `flags | 0x80` for a break), and a
-page is `base64(zstd(records))`. `mapdump` decodes this to `{x, y, connected}` objects. This
-was tested synthetically because the live trace is empty; the record layout comes from the
-library's Rust parser, not from a captured non-empty trace on this robot.
+page is `base64(compress(records))`. The library's Rust parser calls the compression zstd, but
+the measured T90 trace (fw 1.103.0) decodes as **LZMA** — the raw frame has no zstd magic
+(`28 b5 2f fd`) and `mapdata.decompress_payload` identifies it as `lzma`; map info/set remain
+zstd. `server.brands.ecovacs.mapdata.decode_trace` handles both containers and returns raw
+`{x, y, connected}`; the production parser multiplies x/y by **10** to reach millimetres.
 
-Pagination: request the next page with `traceStart += pointCount` while
-`traceStart + pointCount < totalCount`. deebot-client does this automatically. Not exercised
-here because `totalCount` is 0.
+Measured real trace (2026-11-03, one completed scheduled run):
+
+| property | value |
+|---|---|
+| points / pages | **4,549** points over **23** pages of 200 (last page 149); every page reported the same `totalCount: 4549` |
+| pagination integrity | page 0 re-read returned identical `traceValue` bytes; concatenated decoded points = 4,549 |
+| clean id | `cleanId` `474902523` = `getStats.cid` |
+| compression | per page 506–834 B compressed → 1,000 B decompressed (745 B last) = 5 bytes/point, LZMA |
+| break flag | 5 pen-up strokes (indices 0, 1969, 2055, 3819, 4515); two are returns to the dock point |
+| path length | ≈421 m (sum of same-stroke steps) |
+| units check | ×10 bbox 10.52 × 8.87 m sits inside the 10.90 × 9.25 m outline with a symmetric ~185–195 mm inset (robot radius), step ≈100 mm |
+| lifetime | still readable while the robot is idle/docked — **the trace outlives the run**, and `totalCount` may keep growing while one runs |
+
+Pagination: request the next page with `traceStart += pageSize` while
+`traceStart < totalCount`. `pointCount` in the reply is the requested page size (echo), not the
+number of points returned; trust `totalCount` and the decoded count. This was first documented
+from the empty trace and has since been exercised on all 23 real pages. If a run is in
+progress, re-read page 0 after paging and continue if `totalCount` grew.
 
 The trace is **not** floorplan data: it describes where the robot has cleaned, not the walls
 or rooms. Do not use it to discover the map extent.

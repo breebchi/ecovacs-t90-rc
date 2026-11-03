@@ -46,6 +46,9 @@ function connect() {
     // it in lastState as well: the 1 s clock reads lastState and must not re-show stale timers.
     lastState = { ...(lastState || {}), connected: false };
     renderActivity(lastState);
+    renderMissionPanel(lastState);
+    renderSchedulesPanel(lastState);
+    renderMissionClocks();
     clearSelection();
     release();
     setTimeout(connect, retryMs);
@@ -428,6 +431,10 @@ function renderState(s) {
   capabilities = capabilitiesFromState(s);
   maybeLoadMap(s);
   renderActivity(s);
+  renderMissionPanel(s);
+  renderSchedulesPanel(s);
+  renderMissionClocks();
+  syncTraceOverlay(s);
   $("device-name").textContent = deviceLabel(s);
   applyDeviceProfile(s.device);
 
@@ -899,6 +906,905 @@ function renderActivity(s) {
 }
 
 // ---------------------------------------------------------------------------------
+// current mission + schedules & plans (view-only, M6)
+// ---------------------------------------------------------------------------------
+/* Both panels read the gateway's `mission` and `automation` keys from the state frames
+ * (see .tmp/m6-contract.md §4/§5). Nothing in this section sends a robot command: the only
+ * new request is the read-only GET /api/trace, fetched only while a mission is active or
+ * the cleaned-path overlay is switched on. An observer (read-only) tab renders exactly the
+ * same panels, and every field degrades to "-" when the gateway does not report it. */
+const TRACE_MAX_POINTS = 600; // polyline downsampling budget
+const MISSION_DAY_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MISSION_TIMELINE_SKIP = new Set(["manual"]); // not a mission phase
+const MISSION_MON_FRI = [false, true, true, true, true, true, false];
+
+let traceData = null;       // last /api/trace payload ({clean_id, mid, total, points, error})
+let traceFetchInFlight = false;
+let traceRequestAt = 0;     // Date.now() of the last trace request (5 s poll throttle)
+let traceDrawStats = null;  // {total, drawn, segments} of the last overlay draw
+
+// -- small DOM helpers ------------------------------------------------------------
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text != null) element.textContent = String(text);
+  return element;
+}
+
+function clearNode(element) {
+  if (!element) return;
+  while (element.firstChild) element.removeChild(element.firstChild);
+}
+
+function emptyItem(text, className = "list-empty") {
+  return node("li", className, text);
+}
+
+// -- contract objects + capability gating -----------------------------------------
+function missionObject(state = lastState) {
+  const mission = state?.mission;
+  return mission && typeof mission === "object" ? mission : null;
+}
+
+function automationObject(state = lastState) {
+  const automation = state?.automation;
+  return automation && typeof automation === "object" ? automation : null;
+}
+
+/* The capability object to trust for a frame: the frame's own when it has one, else the
+ * cached one (renderState stores it on every frame). Null means "no information". */
+function capabilitiesFor(state) {
+  const caps = state?.capabilities;
+  if (caps && typeof caps === "object") return caps;
+  return capabilityObject();
+}
+
+/* "ok" | "unsupported" | "unknown" | "offline" — the contract's automation capability. */
+function automationSupport(state = lastState) {
+  const frame = state || lastState || {};
+  if (!frame.connected) return "offline";
+  const caps = capabilitiesFor(frame);
+  if (!caps) return "unknown"; // an older gateway: try the data, do not claim "unsupported"
+  const automation = caps.automation;
+  if (automation == null || automation === false || typeof automation !== "object") {
+    return "unsupported";
+  }
+  return automation.schedules === true || automation.plans === true || automation.trace === true
+    ? "ok"
+    : "unsupported";
+}
+
+function traceCapabilityAvailable(state = lastState) {
+  const caps = capabilitiesFor(state || lastState || {});
+  if (!caps) return true; // unknown gateway: let the read-only endpoint answer
+  const automation = caps.automation;
+  if (!automation || typeof automation !== "object") return false;
+  return automation.trace !== false;
+}
+
+function missionActive(state = lastState) {
+  return missionObject(state)?.active === true;
+}
+
+// -- schedule formatting ----------------------------------------------------------
+function scheduleTimeText(schedule) {
+  const hour = Number(schedule?.hour);
+  const minute = Number(schedule?.minute);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return "—";
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+/* repeat bitmap is Sunday-first; "0111110" = Mon-Fri (contract §1.1). */
+function scheduleDaysText(schedule) {
+  if (schedule?.only_once) return "once";
+  const weekdays = schedule?.weekdays;
+  if (!Array.isArray(weekdays) || weekdays.length !== 7) return "—";
+  const flags = weekdays.map((day) => !!day);
+  const count = flags.filter(Boolean).length;
+  if (!count) return "no days";
+  if (count === 7) return "Every day";
+  if (flags.every((day, index) => day === MISSION_MON_FRI[index])) return "Mon-Fri";
+  if (count === 2 && flags[0] && flags[6]) return "Sat-Sun";
+  return flags.reduce((parts, day, index) => {
+    if (day) parts.push(MISSION_DAY_ABBR[index]);
+    return parts;
+  }, []).join(", ");
+}
+
+/* The gateway's next_run_text is "<days> HH:MM"; fall back to the raw fields. */
+function scheduleWhenText(schedule) {
+  const published = schedule?.next_run_text;
+  if (typeof published === "string" && published.trim()) return published.trim();
+  const days = scheduleDaysText(schedule);
+  const time = scheduleTimeText(schedule);
+  if (days === "—" || time === "—") return "—";
+  return `${days} ${time}`;
+}
+
+/* Relative "next run" text: "now" <= 1 min, "in 20h" < 24 h, "in 3d 2h" beyond. */
+function relativeNextText(nextRun, nowMs = Date.now()) {
+  const target = Number(nextRun);
+  if (!Number.isFinite(target)) return null;
+  const delta = target - nowMs / 1000;
+  if (delta <= 60) return "now";
+  if (delta < 24 * 3600) {
+    const hours = Math.floor(delta / 3600);
+    if (hours >= 1) return `in ${hours}h`;
+    return `in ${Math.max(1, Math.floor(delta / 60))}m`;
+  }
+  const days = Math.floor(delta / 86400);
+  const hours = Math.floor((delta - days * 86400) / 3600);
+  return `in ${days}d ${hours}h`;
+}
+
+function scheduleById(sid, state = lastState) {
+  if (sid == null) return null;
+  const schedules = automationObject(state)?.schedules;
+  if (!Array.isArray(schedules)) return null;
+  return schedules.find((schedule) => schedule && String(schedule.sid) === String(sid)) || null;
+}
+
+function scheduleSortNumber(schedule) {
+  const next = Number(schedule?.next_run);
+  if (Number.isFinite(next)) return next;
+  const hour = Number(schedule?.hour);
+  const minute = Number(schedule?.minute);
+  if (Number.isFinite(hour) && Number.isFinite(minute)) return hour * 60 + minute;
+  return Infinity;
+}
+
+function sortedSchedules(schedules) {
+  return (Array.isArray(schedules) ? schedules : [])
+    .filter((schedule) => schedule && typeof schedule === "object")
+    .slice()
+    .sort((a, b) => {
+      const aEnabled = a.enabled !== false;
+      const bEnabled = b.enabled !== false;
+      if (aEnabled !== bEnabled) return aEnabled ? -1 : 1;
+      const aNext = scheduleSortNumber(a);
+      const bNext = scheduleSortNumber(b);
+      if (aNext !== bNext) return aNext - bNext;
+      return String(a.sid ?? "").localeCompare(String(b.sid ?? ""));
+    });
+}
+
+// -- mission formatting -----------------------------------------------------------
+function sceneRoomName(roomId) {
+  const id = Number(roomId);
+  if (!Number.isFinite(id)) return null;
+  for (const room of mapScene?.rooms ?? []) {
+    if (Number(room.id) === id) return room.name || `room ${id}`;
+  }
+  return null;
+}
+
+function missionRoomName(room) {
+  if (!room || typeof room !== "object") return null;
+  if (room.name) return String(room.name);
+  const id = room.id ?? room.room_id;
+  if (id == null || !Number.isFinite(Number(id))) return null;
+  return sceneRoomName(id) || `room ${id}`;
+}
+
+/* Contract title: plan name → source fallbacks → "No mission yet". */
+function missionTitle(mission) {
+  const plan = mission?.plan;
+  if (plan && typeof plan === "object") {
+    if (plan.name) return String(plan.name);
+    if (plan.qcid != null) return "Saved plan";
+  }
+  const source = mission?.source;
+  if (source === "schedule") return "Scheduled clean";
+  if (source === "plan") return "Saved plan";
+  if (source === "app") return "App-started clean";
+  if (mission?.active === true) return "Manual run";
+  if (mission && (mission.clean_id != null || mission.started != null)) return "Last session";
+  return "No mission yet";
+}
+
+/* Contract badge: "Scheduled · Mon-Fri 09:30" / "Matched saved plan" / "App-started" /
+ * "Not reported". Returns {text, kind} where kind feeds the badge colour classes. */
+function missionSourceBadge(mission) {
+  const attribution = mission?.attribution;
+  if (attribution && typeof attribution === "object" && attribution.kind === "schedule") {
+    if (attribution.confidence === "exact") {
+      const schedule = scheduleById(attribution.sid);
+      const when = schedule ? scheduleWhenText(schedule) : "—";
+      return { text: when === "—" ? "Scheduled" : `Scheduled · ${when}`, kind: "ok" };
+    }
+    return { text: "Scheduled", kind: "warn" };
+  }
+  if (attribution && typeof attribution === "object" && attribution.kind === "plan") {
+    return attribution.confidence === "inferred"
+      ? { text: "Matched saved plan", kind: "warn" }
+      : { text: "Saved plan", kind: "ok" };
+  }
+  if (mission?.source === "app") return { text: "App-started", kind: "" };
+  if (mission?.source === "schedule") return { text: "Scheduled", kind: "warn" };
+  if (mission?.source === "plan") return { text: "Saved plan", kind: "" };
+  return { text: "Not reported", kind: "" };
+}
+
+function missionSessionExists(mission) {
+  return !!mission && (
+    mission.active === true || mission.clean_id != null || mission.started != null
+  );
+}
+
+function missionElapsedText(mission, state = lastState) {
+  if (!mission) return "—";
+  if (mission.active === true) {
+    if (state?.connected === false) return "—"; // stale frames must not tick
+    const started = Number(mission.started);
+    if (!Number.isFinite(started)) return "—";
+    return missionDurationText(Math.max(0, Date.now() / 1000 - started));
+  }
+  const timeSeconds = Number(mission.stats?.time_s);
+  if (Number.isFinite(timeSeconds)) return missionDurationText(timeSeconds);
+  const started = Number(mission.started);
+  if (!Number.isFinite(started)) return "—";
+  return missionDurationText(Math.max(0, Number(mission.updated) - started || 0));
+}
+
+function missionDurationText(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds)));
+  if (!Number.isFinite(total)) return "—";
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (total < 3600) return `${minutes}m ${String(total % 60).padStart(2, "0")}s`;
+  const hours = Math.floor(total / 3600);
+  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/* Ordered chips: plan rooms when attributed, else the executed room order. */
+function missionRoomEntries(mission) {
+  const planRooms = Array.isArray(mission?.plan?.rooms) ? mission.plan.rooms : [];
+  if (planRooms.length) {
+    return planRooms.map((room) => {
+      const rawState = room?.state;
+      const state = rawState === "done" || rawState === "current" || rawState === "pending"
+        ? rawState
+        : "pending";
+      const count = Number(room?.count);
+      return {
+        id: room?.id ?? null,
+        name: missionRoomName(room) || (room?.id != null ? `room ${room.id}` : "room"),
+        count: Number.isFinite(count) && count > 1 ? count : null,
+        state,
+      };
+    });
+  }
+  const executed = Array.isArray(mission?.executed_rooms) ? mission.executed_rooms : [];
+  const currentId = mission?.current_room?.id ?? null;
+  return executed.map((roomId) => {
+    const current = currentId != null && Number(currentId) === Number(roomId);
+    return {
+      id: roomId,
+      name: (current ? mission?.current_room?.name : null) || sceneRoomName(roomId) || `room ${roomId}`,
+      count: null,
+      state: "done",
+    };
+  });
+}
+
+/* "1/8 rooms · 47 m² · 73 min" — the contract's progress line. */
+function missionStatsText(mission, rooms) {
+  const progress = mission?.progress && typeof mission.progress === "object" ? mission.progress : {};
+  const stats = mission?.stats && typeof mission.stats === "object" ? mission.stats : {};
+  const total = Number(progress.rooms_total);
+  const done = Number(progress.rooms_done);
+  const parts = [];
+  if (Number.isFinite(total) && total > 0) {
+    parts.push(`${Number.isFinite(done) ? Math.max(0, done) : 0}/${total} rooms`);
+  } else if (rooms.length) {
+    parts.push(`${rooms.length} room${rooms.length === 1 ? "" : "s"}`);
+  }
+  const area = activityStatText(stats.area);
+  if (area != null) parts.push(`${area} m²`);
+  const minutes = activityMinutesText(stats.time_s);
+  if (minutes != null) parts.push(`${minutes} min`);
+  return parts.length ? parts.join(" · ") : "—";
+}
+
+// -- mission rendering ------------------------------------------------------------
+function renderMissionPanel(frame) {
+  const state = frame || lastState || {};
+  const panel = $("mission-panel");
+  if (!panel) return;
+  const mission = missionObject(state);
+  const support = automationSupport(state);
+  const session = missionSessionExists(mission);
+  const showBody = session && state.connected !== false;
+
+  panel.dataset.active = mission?.active === true ? "true" : "false";
+  panel.dataset.source = mission?.source == null ? "" : String(mission.source);
+  panel.classList.toggle("is-active", mission?.active === true);
+  panel.classList.toggle("is-stale", state.connected === false);
+
+  const emptyEl = $("mission-empty");
+  const bodyEl = $("mission-body");
+  let emptyText = "";
+  if (!state.connected) {
+    emptyText = "Offline — reconnect to see the current mission.";
+  } else if (support === "unsupported") {
+    emptyText = "This robot does not report mission data (no automation capability).";
+  } else if (!session) {
+    emptyText = "No mission yet — start a clean to see its plan and progress here.";
+  }
+  if (emptyEl) {
+    emptyEl.hidden = showBody;
+    if (!showBody) emptyEl.textContent = emptyText || "No mission data reported.";
+  }
+  if (bodyEl) bodyEl.hidden = !showBody;
+
+  const titleEl = $("mission-title");
+  if (titleEl) {
+    titleEl.textContent = session ? missionTitle(mission) : "No mission yet";
+    const qcid = mission?.plan?.qcid;
+    titleEl.title = qcid != null ? `saved plan ${qcid}` : (session ? "mission reported by the gateway" : "");
+  }
+  const badge = missionSourceBadge(session ? mission : null);
+  const badgeEl = $("mission-source");
+  if (badgeEl) {
+    badgeEl.textContent = badge.text;
+    badgeEl.className = "badge mission-source" + (badge.kind ? ` ${badge.kind}` : "");
+  }
+  const startedEl = $("mission-started");
+  if (startedEl) {
+    if (showBody && Number.isFinite(Number(mission.started))) {
+      startedEl.textContent = activityClock(mission.started);
+      startedEl.title = new Date(Number(mission.started) * 1000).toLocaleString();
+    } else {
+      startedEl.textContent = "—";
+      startedEl.title = "";
+    }
+  }
+  const elapsedEl = $("mission-elapsed");
+  if (elapsedEl) elapsedEl.textContent = showBody ? missionElapsedText(mission, state) : "—";
+
+  if (!showBody) {
+    clearNode($("mission-rooms"));
+    clearNode($("mission-timeline"));
+    const statsEl = $("mission-stats");
+    if (statsEl) statsEl.textContent = "—";
+    const currentEl = $("mission-current-room");
+    if (currentEl) {
+      currentEl.textContent = "current room —";
+      currentEl.classList.remove("has-room");
+    }
+    const bar = $("mission-progress-bar");
+    if (bar) bar.style.width = "0%";
+    const progressEl = $("mission-progress");
+    if (progressEl) {
+      delete progressEl.dataset.fraction;
+      progressEl.setAttribute("aria-valuenow", "0");
+    }
+    drawMissionCurve(null);
+    return;
+  }
+
+  const rooms = missionRoomEntries(mission);
+  renderMissionRooms(rooms);
+  renderMissionTimeline(mission, state);
+  renderMissionCurrentRoom(mission, state);
+
+  const statsEl = $("mission-stats");
+  if (statsEl) statsEl.textContent = missionStatsText(mission, rooms);
+  const fraction = Number(mission?.progress?.fraction);
+  const progressEl = $("mission-progress");
+  const bar = $("mission-progress-bar");
+  const percent = Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) * 100 : 0;
+  if (bar) bar.style.width = `${percent.toFixed(1)}%`;
+  if (progressEl) {
+    if (Number.isFinite(fraction)) {
+      progressEl.dataset.fraction = String(fraction);
+      progressEl.setAttribute("aria-valuenow", String(Math.round(percent)));
+    } else {
+      delete progressEl.dataset.fraction;
+      progressEl.setAttribute("aria-valuenow", "0");
+    }
+    progressEl.dataset.active = mission?.active === true ? "true" : "false";
+    const progress = mission?.progress || {};
+    progressEl.title = Number.isFinite(Number(progress.rooms_total))
+      ? `${Number(progress.rooms_done) || 0}/${Number(progress.rooms_total)} rooms`
+      : "no plan attributed — showing the executed room order";
+  }
+  drawMissionCurve(mission);
+}
+
+function renderMissionRooms(rooms) {
+  const list = $("mission-rooms");
+  if (!list) return;
+  clearNode(list);
+  if (!rooms.length) {
+    list.appendChild(emptyItem("no room order reported"));
+    return;
+  }
+  rooms.forEach((room) => {
+    const chip = node("li", `room ${room.state}`);
+    chip.dataset.roomId = room.id == null ? "" : String(room.id);
+    chip.dataset.state = room.state;
+    chip.title = room.id == null
+      ? `${room.name} — ${room.state}`
+      : `${room.name} (room ${room.id}) — ${room.state}`;
+    chip.appendChild(node("span", "room-name", room.name));
+    if (room.count != null) chip.appendChild(node("span", "room-count", `×${room.count}`));
+    list.appendChild(chip);
+  });
+}
+
+function renderMissionCurrentRoom(mission, state) {
+  const element = $("mission-current-room");
+  if (!element) return;
+  const current = mission?.current_room;
+  // An explicitly null current_room is a fact (e.g. the robot parked outside every room at
+  // the end of a plan), not missing data: only fall back when the gateway omits the key.
+  const hasCurrentKey = !!mission && Object.prototype.hasOwnProperty.call(mission, "current_room");
+  let name = null;
+  let id = null;
+  if (current && typeof current === "object") {
+    id = current.id ?? null;
+    name = current.name || null;
+    if (!name && id != null) name = sceneRoomName(id);
+    if (!name && id != null) name = `room ${id}`;
+  }
+  if (!name && !hasCurrentKey) {
+    // older gateway: fall back to the latest executed room for a meaningful readout
+    const executed = Array.isArray(mission?.executed_rooms) ? mission.executed_rooms : [];
+    if (executed.length) {
+      id = executed[executed.length - 1];
+      name = sceneRoomName(id) || `room ${id}`;
+    }
+  }
+  if (name) {
+    element.textContent = `current: ${name}${id != null ? ` (room ${id})` : ""}`;
+    element.classList.add("has-room");
+    element.title = state?.connected === false ? "stale — the gateway is offline" : "";
+  } else {
+    element.textContent = "current room —";
+    element.classList.remove("has-room");
+    element.title = "";
+  }
+}
+
+function renderMissionTimeline(mission, state) {
+  const list = $("mission-timeline");
+  if (!list) return;
+  clearNode(list);
+  const history = Array.isArray(state?.activity?.history) ? state.activity.history : [];
+  const started = Number(mission?.started);
+  const rows = history
+    .filter((entry) => entry && typeof entry === "object")
+    .filter((entry) => !MISSION_TIMELINE_SKIP.has(String(entry.state ?? "")))
+    // A second of tolerance: stats.start is the robot's frame, the history entry is stamped
+    // when the hub received the transition (they can differ by a fraction of a second).
+    .filter((entry) => !Number.isFinite(started) || Number(entry.ts) >= started - 2)
+    .map((entry) => ({ entry, ts: Number(entry.ts) }))
+    .filter((row) => Number.isFinite(row.ts))
+    .sort((a, b) => a.ts - b.ts)
+    .slice(-6);
+  if (!rows.length) {
+    list.appendChild(emptyItem("No session transitions yet"));
+    return;
+  }
+  for (const { entry } of rows) {
+    const row = node("li", "mission-timeline-row");
+    row.dataset.state = entry.state == null ? "unknown" : String(entry.state);
+    row.appendChild(node("span", "mission-timeline-time", activityClock(entry.ts)));
+    row.appendChild(node("span", "mission-timeline-text", activityHistoryText(entry)));
+    list.appendChild(row);
+  }
+}
+
+/* Optional small area/time curve from mission.samples: area (m², accent) and cleaning
+ * minutes (blue) over the sample index. Purely decorative — no data is inferred from it. */
+function drawMissionCurve(mission) {
+  const canvas = $("mission-curve");
+  if (!canvas || !canvas.getContext) return;
+  const rect = canvas.getBoundingClientRect();
+  const width = rect.width || canvas.width || 480;
+  const height = rect.height || 64;
+  const dpr = window.devicePixelRatio || 1;
+  const pixelWidth = Math.max(1, Math.round(width * dpr));
+  const pixelHeight = Math.max(1, Math.round(height * dpr));
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const samples = Array.isArray(mission?.samples)
+    ? mission.samples.filter((sample) => sample && typeof sample === "object")
+    : [];
+  const points = samples
+    .map((sample) => ({
+      area: Number(sample.area),
+      minutes: Number(sample.time_s) / 60,
+    }))
+    .filter((point) => Number.isFinite(point.area) || Number.isFinite(point.minutes));
+  const padding = 4;
+  ctx.strokeStyle = "rgba(255,255,255,.06)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, height - padding + 0.5);
+  ctx.lineTo(width, height - padding + 0.5);
+  ctx.stroke();
+  if (points.length < 2) {
+    ctx.fillStyle = "rgba(125,143,158,.8)";
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("stats samples appear during a run", width / 2, height / 2);
+    return;
+  }
+  const areaMax = Math.max(1, ...points.map((point) => (Number.isFinite(point.area) ? point.area : 0)));
+  const timeMax = Math.max(1, ...points.map((point) => (Number.isFinite(point.minutes) ? point.minutes : 0)));
+  const xAt = (index) => (index / (points.length - 1)) * (width - 2 * padding) + padding;
+  const yAt = (value, max) => height - padding - (value / max) * (height - 2 * padding);
+  const drawSeries = (key, max, colour, fill) => {
+    ctx.beginPath();
+    points.forEach((point, index) => {
+      const value = Number.isFinite(point[key]) ? point[key] : 0;
+      const x = xAt(index);
+      const y = yAt(value, max);
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    if (fill) {
+      ctx.lineTo(xAt(points.length - 1), height - padding);
+      ctx.lineTo(xAt(0), height - padding);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+    }
+    ctx.strokeStyle = colour;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  };
+  drawSeries("area", areaMax, "rgba(53,208,186,.95)", "rgba(53,208,186,.12)");
+  drawSeries("minutes", timeMax, "rgba(139,185,232,.9)", null);
+  ctx.fillStyle = "rgba(125,143,158,.9)";
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(`area ${areaMax.toFixed(1)} m²`, 5, 3);
+  ctx.fillStyle = "rgba(139,185,232,.9)";
+  ctx.textAlign = "right";
+  ctx.fillText(`${timeMax.toFixed(0)} min`, width - 5, 3);
+}
+
+// -- schedules & plans rendering --------------------------------------------------
+function visiblePlans(plans) {
+  const activeMid = lastState?.map?.mid;
+  if (activeMid == null || activeMid === "") return plans;
+  return plans.filter((plan) => plan && (plan.mid == null || String(plan.mid) === String(activeMid)));
+}
+
+function planRoomNames(plan) {
+  const rooms = Array.isArray(plan?.rooms) ? plan.rooms : [];
+  return rooms.map((room) => missionRoomName(room) || "—");
+}
+
+function renderSchedulesPanel(frame) {
+  const state = frame || lastState || {};
+  const support = automationSupport(state);
+  const automation = automationObject(state);
+  const schedules = Array.isArray(automation?.schedules) ? automation.schedules : [];
+  const plans = Array.isArray(automation?.plans) ? automation.plans : [];
+  const listEl = $("schedule-list");
+  const planEl = $("plan-list");
+  const noteEl = $("schedule-note");
+  const countEl = $("schedule-count");
+  const nextEl = $("schedule-next");
+  if (!listEl || !planEl || !noteEl) return;
+
+  const error = automation?.error == null ? "" : String(automation.error);
+  let note = "";
+  let noteKind = "";
+  if (!state.connected) {
+    note = "Offline — reconnect to read the robot's schedules and saved plans.";
+  } else if (support === "unsupported") {
+    note = "This robot does not report schedules, saved plans or a cleaned path (read-only).";
+    noteKind = "warn";
+  } else if (support === "unknown" && !automation) {
+    note = "This gateway does not report schedule or plan data.";
+  } else if (error) {
+    note = `Schedules unavailable: ${error}`;
+    noteKind = "warn";
+  }
+  noteEl.hidden = !note;
+  noteEl.textContent = note;
+  noteEl.className = "schedule-note" + (noteKind ? ` ${noteKind}` : "");
+
+  const robotDataUsable = state.connected && support !== "unsupported";
+  const sorted = robotDataUsable ? sortedSchedules(schedules) : [];
+  const enabledCount = sorted.filter((schedule) => schedule.enabled !== false).length;
+  if (countEl) {
+    countEl.textContent = robotDataUsable
+      ? `${schedules.length} schedule${schedules.length === 1 ? "" : "s"} (${enabledCount} enabled) · ` +
+        `${plans.length} plan${plans.length === 1 ? "" : "s"}`
+      : "—";
+  }
+
+  clearNode(listEl);
+  if (!robotDataUsable) {
+    listEl.appendChild(emptyItem(state.connected ? "no robot data" : "offline"));
+  } else if (!sorted.length) {
+    listEl.appendChild(emptyItem("No scheduled tasks reported"));
+  } else {
+    for (const schedule of sorted) {
+      listEl.appendChild(scheduleRow(schedule));
+    }
+  }
+
+  const soonest = robotDataUsable
+    ? sorted.find((schedule) => schedule.enabled !== false && Number.isFinite(Number(schedule.next_run)))
+    : null;
+  if (nextEl) {
+    if (soonest) {
+      const when = scheduleWhenText(soonest);
+      const relative = relativeNextText(soonest.next_run);
+      const name = soonest.plan_name ? ` · ${soonest.plan_name}` : "";
+      nextEl.textContent = `next: ${when}${name}${relative ? ` · ${relative}` : ""}`;
+      nextEl.title = soonest.next_run_text ? `robot timezone: ${soonest.next_run_text}` : "";
+    } else if (robotDataUsable && sorted.some((schedule) => schedule.enabled !== false)) {
+      nextEl.textContent = "next: no upcoming run";
+      nextEl.title = "";
+    } else {
+      nextEl.textContent = "next: —";
+      nextEl.title = "";
+    }
+  }
+
+  clearNode(planEl);
+  if (!robotDataUsable) {
+    planEl.appendChild(emptyItem(state.connected ? "no robot data" : "offline"));
+    return;
+  }
+  const activePlans = visiblePlans(plans);
+  if (!activePlans.length) {
+    planEl.appendChild(emptyItem(plans.length ? "no saved plans for the active map" : "No saved plans reported"));
+    return;
+  }
+  for (const plan of activePlans) {
+    planEl.appendChild(planRow(plan));
+  }
+}
+
+function scheduleRow(schedule) {
+  const enabled = schedule.enabled !== false;
+  const row = node("li", "schedule-row" + (enabled ? "" : " disabled"));
+  row.dataset.sid = schedule.sid == null ? "" : String(schedule.sid);
+  row.dataset.enabled = enabled ? "true" : "false";
+
+  row.appendChild(node("span", "schedule-time", scheduleTimeText(schedule)));
+  row.appendChild(node("span", "schedule-days", scheduleDaysText(schedule)));
+  const planName = schedule.plan_name || (schedule.plan_qcid != null ? `plan ${schedule.plan_qcid}` : "—");
+  row.appendChild(node("span", "schedule-plan", planName));
+  const badge = node("span", `badge schedule-badge ${enabled ? "ok" : ""}`, enabled ? "enabled" : "paused");
+  row.appendChild(badge);
+  if (enabled) {
+    const relative = relativeNextText(schedule.next_run);
+    const nextText = relative || "no upcoming run";
+    const next = node("span", "schedule-next-run", nextText);
+    if (schedule.next_run_text) next.title = schedule.next_run_text;
+    row.appendChild(next);
+  } else {
+    row.appendChild(node("span", "schedule-next-run", "—"));
+  }
+  return row;
+}
+
+function planRow(plan) {
+  const order = planRoomNames(plan);
+  const label = plan.name || (plan.qcid != null ? `plan ${plan.qcid}` : "plan");
+  const row = node("li", "plan-row");
+  row.dataset.qcid = plan.qcid == null ? "" : String(plan.qcid);
+  row.appendChild(node("span", "plan-name", label));
+  const count = order.length;
+  row.appendChild(node("span", "plan-count", `${count} room${count === 1 ? "" : "s"}`));
+  const rooms = node("span", "plan-rooms", order.length ? order.join(" → ") : "no rooms");
+  rooms.title = order.join(" → ");
+  row.appendChild(rooms);
+  return row;
+}
+
+// -- cleaned-path trace overlay (read-only GET /api/trace) -------------------------
+function traceOverlayEnabled() {
+  return !!$("trace-overlay")?.checked;
+}
+
+function traceStatusText(text, kind = "") {
+  const element = $("trace-status");
+  if (!element) return;
+  element.textContent = text;
+  element.className = "sub" + (kind ? ` ${kind}` : "");
+}
+
+function updateTraceStatus() {
+  if (!traceOverlayEnabled()) {
+    traceStatusText("");
+    return;
+  }
+  if (!traceData) {
+    traceStatusText("cleaned path —");
+    return;
+  }
+  if (traceData.error) {
+    traceStatusText("cleaned path unavailable", "warn");
+    return;
+  }
+  const total = Array.isArray(traceData.points) ? traceData.points.length : 0;
+  if (!total) {
+    traceStatusText("no cleaned path yet");
+    return;
+  }
+  const sampled = traceDrawStats && traceDrawStats.total === total ? traceDrawStats : null;
+  const drawn = sampled && sampled.drawn < total ? ` → ${sampled.drawn} drawn` : "";
+  const breaks = sampled && sampled.segments > 1 ? ` · ${sampled.segments} legs` : "";
+  traceStatusText(`cleaned path: ${total} pts${drawn}${breaks}`);
+}
+
+function tracePollNeeded(state = lastState) {
+  return !!state?.connected && (missionActive(state) || traceOverlayEnabled());
+}
+
+function requestTrace(force = false) {
+  if (!lastState?.connected) return;
+  if (traceFetchInFlight) return;
+  const now = Date.now();
+  if (!force && now - traceRequestAt < 4000) return;
+  traceRequestAt = now;
+  fetchTrace(force);
+}
+
+/* GET /api/trace — read-only, served from the hub cache; ?refresh=1 asks the hub for one
+ * fresh getMapTrace read. Failures are status text only: the panel never throws. */
+async function fetchTrace(force) {
+  if (traceFetchInFlight) return;
+  traceFetchInFlight = true;
+  try {
+    const response = await fetch(`/api/trace${force ? "?refresh=1" : ""}`, { cache: "no-store" });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.error) {
+      traceData = {
+        ...(traceData || {}),
+        error: String(payload.error || `trace unavailable (${response.status})`),
+        points: [],
+      };
+    } else {
+      traceData = payload;
+    }
+  } catch (error) {
+    traceData = {
+      ...(traceData || {}),
+      error: String(error?.message || error),
+      points: [],
+    };
+  } finally {
+    traceFetchInFlight = false;
+    updateTraceStatus();
+    scheduleMapDraw();
+  }
+}
+
+/* Called from renderState: capability gating for the toggle + first look at a new run. */
+function syncTraceOverlay(state) {
+  const input = $("trace-overlay");
+  const supported = traceCapabilityAvailable(state);
+  if (input) {
+    input.disabled = !supported;
+    if (!supported && input.checked) input.checked = false;
+    if (!supported) traceStatusText("no cleaned path on this robot", "warn");
+    else if (traceOverlayEnabled()) updateTraceStatus();
+  }
+  if (!supported || !state?.connected) return;
+  if (!tracePollNeeded(state)) return;
+  const mission = missionObject(state);
+  const cleanId = mission?.clean_id == null ? null : String(mission.clean_id);
+  const cachedId = traceData?.clean_id == null ? null : String(traceData.clean_id);
+  if (!traceData || cachedId !== cleanId) requestTrace(false); // first look at a new run
+}
+
+function traceSegments(points) {
+  // points[i] = [x, y, connected]; connected 1 = the line continues, 0 = pen-up here.
+  const segments = [];
+  let current = [];
+  for (const point of points) {
+    if (!Array.isArray(point) || point.length < 2) continue;
+    const x = Number(point[0]);
+    const y = Number(point[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    current.push([x, y]);
+    if (!Number(point[2])) { // pen-up: the next point starts a new sub-path
+      if (current.length > 1) segments.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 1) segments.push(current);
+  return segments;
+}
+
+/* Keep the polyline under TRACE_MAX_POINTS while preserving every sub-path's ends. */
+function downsampleSegments(segments, maxPoints) {
+  const total = segments.reduce((sum, segment) => sum + segment.length, 0);
+  if (total <= maxPoints) return { segments, drawn: total };
+  const sample = (stride) => {
+    const kept = [];
+    let drawn = 0;
+    for (const segment of segments) {
+      const points = [];
+      for (let index = 0; index < segment.length; index += stride) points.push(segment[index]);
+      if (points[points.length - 1] !== segment[segment.length - 1]) {
+        points.push(segment[segment.length - 1]);
+      }
+      if (points.length < 2) continue;
+      kept.push(points);
+      drawn += points.length;
+    }
+    return { segments: kept, drawn };
+  };
+  let stride = Math.max(1, Math.ceil(total / maxPoints));
+  let sampled = sample(stride);
+  while (sampled.drawn > maxPoints && stride < total) {
+    stride += 1;
+    sampled = sample(stride);
+  }
+  return sampled;
+}
+
+function drawTraceOverlay(view) {
+  if (!traceOverlayEnabled() || !traceData || traceData.error) return;
+  if (!mapScene || !view) return;
+  const traceMid = traceData.mid == null ? null : String(traceData.mid);
+  const sceneMid = mapScene.mid == null ? null : String(mapScene.mid);
+  if (traceMid && sceneMid && traceMid !== sceneMid) {
+    traceStatusText("cleaned path is for another map", "warn");
+    return;
+  }
+  const points = Array.isArray(traceData.points) ? traceData.points : [];
+  if (!points.length) {
+    traceDrawStats = { total: 0, drawn: 0, segments: 0 };
+    updateTraceStatus();
+    return;
+  }
+  const sampled = downsampleSegments(traceSegments(points), TRACE_MAX_POINTS);
+  traceDrawStats = { total: points.length, drawn: sampled.drawn, segments: sampled.segments.length };
+  if (!sampled.segments.length) {
+    updateTraceStatus();
+    return;
+  }
+  mapCtx.save();
+  mapCtx.strokeStyle = "rgba(232,134,60,.92)";
+  mapCtx.lineWidth = 1.6;
+  mapCtx.lineJoin = "round";
+  mapCtx.lineCap = "round";
+  for (const segment of sampled.segments) {
+    mapCtx.beginPath();
+    tracePath(view, segment, false);
+    mapCtx.stroke();
+  }
+  mapCtx.restore();
+  updateTraceStatus();
+}
+
+// -- 1 s elapsed clock (reads the last frame, no network) --------------------------
+function renderMissionClocks() {
+  const elapsedEl = $("mission-elapsed");
+  if (!elapsedEl) return;
+  const bodyEl = $("mission-body");
+  const mission = missionObject();
+  if (!bodyEl || bodyEl.hidden || !mission || !lastState?.connected) {
+    elapsedEl.textContent = "—";
+    return;
+  }
+  elapsedEl.textContent = missionElapsedText(mission, lastState);
+}
+
+// ---------------------------------------------------------------------------------
 // map
 // ---------------------------------------------------------------------------------
 const mapCanvas = $("map-canvas");
@@ -981,6 +1887,8 @@ async function loadMap(force = false) {
     updateHoverUi();
     updateMapMeta();
     renderActivity(lastState); // room name in the activity detail needs the loaded map
+    renderMissionPanel(lastState); // fall back to map room names for executed rooms
+    renderSchedulesPanel(lastState);
     scheduleMapDraw();
   } catch (error) {
     if (!lastState?.connected) return;
@@ -1697,6 +2605,8 @@ function drawMap() {
     }
   });
 
+  drawTraceOverlay(view); // M6 cleaned path, drawn under the station/robot markers
+
   drawStation(view);
   if (mapMode === "point") drawTargetLine(view);
 
@@ -1963,14 +2873,43 @@ updateHoverUi();
 updateTargetUi();
 updateChargeButton();
 
-// One clock for every "for 12s" / "for 3m 05s" timer in the activity panel. It only reads
-// the last state frame; there is no polling request.
-setInterval(renderActivityClocks, 1000);
+// M6: the cleaned-path overlay is a pure view toggle. Switching it on allows one fresh
+// read-only trace read (?refresh=1, getMapTrace only); polling then uses the hub cache.
+$("trace-overlay").addEventListener("change", () => {
+  if (!traceOverlayEnabled()) {
+    traceStatusText("");
+    scheduleMapDraw();
+    return;
+  }
+  if (!lastState?.connected) {
+    traceStatusText("cleaned path unavailable (offline)", "warn");
+    return;
+  }
+  traceRequestAt = 0;
+  requestTrace(true);
+});
+
+// One clock for every "for 12s" / "for 3m 05s" timer in the activity panel and the mission
+// elapsed time. It only reads the last state frame; there is no polling request.
+setInterval(() => {
+  renderActivityClocks();
+  renderMissionClocks();
+}, 1000);
+
+// M6 mission trace: read-only GET /api/trace, only while a mission is active or the overlay
+// is enabled (contract §4.3). Served from the hub cache; the interval is the 5 s poll.
+setInterval(() => {
+  if (tracePollNeeded()) requestTrace(false);
+}, 5000);
 
 // if the server already has a session, adopt it
 (async () => {
   const state = await fetch("/api/state").then((r) => r.json()).catch(() => null);
   if (state?.connected) renderState(state);
-  else if (state) renderActivity(state); // render the offline header without a state frame
+  else if (state) {
+    renderActivity(state); // render the offline header without a state frame
+    renderMissionPanel(state);
+    renderSchedulesPanel(state);
+  }
   connect();
 })();

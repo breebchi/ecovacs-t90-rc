@@ -266,3 +266,104 @@ stats `14 m² / 1260 s`, availability true.
 Not observed (the read-only session stayed docked): `onWorkState`/`onStats` pushes, station
 emptying/washing/drying phases, and any non-idle work-state pairs. Observe those by starting a
 clean from the vendor app while the gateway is connected; no command from this repo is needed.
+
+### E13 — manual motion pushes nothing; the pose must be pulled (MCP bridge)  ✅ measured
+
+2026-11-02/03, fw 1.103.0, an owner-approved session that drove the robot through the gateway's
+MCP bridge and returned it to the dock. These are the measurements behind the hub's
+`state.motion` tracker (`RobotDriver.refresh_state()` → typed `getPos` + `getWorkState`).
+
+| observation | result |
+|---|---|
+| `move forward` ack | RCP `move` `{"act":"forward"}`, reply code `0` in **74–122 ms** |
+| when the pose starts changing | **~3.5 s after the ack** from the dock: the robot is still undocking while the reply has long been sent. A first 3 s grace was too short and made a real hop look like "the robot did not move". |
+| hop duration / distance | motion visible for ~11–15 s; one pulse covered **1548–1559 mm** on this floor (the earlier measurement was 1561 mm). One shortened run stopped at 553 mm — do not assume a fixed distance, read the measured `moved`. |
+| pushes during/after the hop | **none.** No `onPos`/`onWorkState` publish arrives after a manual pulse, so a push-only cache keeps the pre-move pose, `at_station: true` and `docked` indefinitely. |
+| typed `getPos` during the hop | answers and emits `PositionsEvent` (robot + `chargePos`); typed `getWorkState` emits `StationEvent`/`StateEvent` (`stationState: goCharging` maps to robot `returning`) |
+| generic `CustomCommand("getPos")` | returns the raw reply but does **not** publish a pose event — the reason `RobotLink.send_typed` exists |
+| turn `left 30°` | `turnLeft` + `stop`; heading moved **36–42°** in the typed pose (pre-fix cache reported no change). A timed hold is approximate by design. |
+| return `charge {"act":"go"}` | sometimes accepted with code `0` and then **ignored** (no movement for 12 s); a second identical RCP started the drive home. Return took 16–37 s over ~1.55 m. |
+| dock detection | there is no "docked" sensor event on this path; the typed `getPos` `chargePos` is the charger pose, so `at_station`/`docked` are derived from the two poses (75 mm tolerance) once the pose is quiet |
+| transport drop | `deebot_client` can log `Could not execute command move` with a `ConnectionResetError` on its HTTP relay and return `raw_response: {}`; the old wrapper logged that as `code: None` (i.e. accepted). One such dropped `move` was observed during the live run (the pose never changed) and a delayed/queued pulse was seen executing later — the reason an empty reply is now treated as a link failure. |
+
+Consequences implemented in the gateway: `RobotDriver.refresh_state()`, `RobotLink.send_typed`,
+`state.motion` (pulse/turn/return tracker), pose-derived `docked`/`idle` reconciliation, one
+automatic re-send of an ignored return, an empty-reply check in `CloudLink` so a dropped
+command is an error rather than a code-less success, and MCP waits that treat
+`state.motion.active` as busy.
+
+### E14 — schedules, saved plans and the robot timezone (M6)  ✅ read-only measured
+
+2026-11-03, fw 1.103.0, robot idle/docked. One MQTT session, **35 read-only `get*` requests,
+all `code 0`**, ~7 s; the gateway on `127.0.0.1:8766` was confirmed **not listening before and
+after** the capture, so nothing was started. Full field-level evidence in the M6 protocol
+notes (gitignored; abridged here). The dashboard reads, and never writes, the following:
+
+| RCP + payload | reply | conclusion |
+|---|---|---|
+| `getSched_V2` `{"type":1}` | `data` = **array** of 3 schedule objects | 2 enabled (one weekday-repeat schedule with a Monday–Friday bitmap, one single-weekend-day schedule), 1 disabled; each carries `sid`, `hour`/`minute`, `mid`, `mapNickName`, `state`, `trigger`, `supportBatchDel` and a `content` object |
+| `getQuickCommand` `{"type":"1"}` | `data` = array of 1 map group with an `array` of 3 plans | plans carry `qcid`, `name`, `content`, `icon`, `mid`, `fromAiRecommend`, `state`, `type`; `{"type":"1,2"}` returned byte-identical data, i.e. only type 1 is populated here |
+| `getTimeZone` (no body) | `{"code":"Europe/Berlin","isReset":0,"tzm":60}` | `data.code` is the IANA zone (`data.tzm` = **minutes** UTC offset, 60 = CET); schedule `hour`/`minute` are wall-clock in this zone. Field-name trap: the zone id is `data.code`, not `data.timezone` |
+| `getWorkState` (no body) | `{"paused":0,"robotState":{"state":"idle","trigger":"schedule"},"stationState":{"state":"drying","trigger":"app"}}` | `robotState.trigger` = why the current/last **run** started; `stationState.trigger` is independent. A schedule entry’s own `trigger` field is the **creator** source (all `"app"`), not the run source |
+| `getBlock` (no body) | `{"enable":0,"start":"20:0","end":"8:0"}` | this is **Do-Not-Disturb**, not a cleaning schedule; `H:M` local time, not zero-padded |
+
+Schedule/plan grammar (certain vs unknown):
+
+- `repeat` is a 7-char bitmap, **index 0 = Sunday**: `"0111110"` = Mon–Fri, `"0000001"` = the
+  last day of the week (Saturday under the Sunday-first mapping the reference client uses),
+  `"0000000"` = no day selected / one-off. The all-zero schedule was also `enable:0`.
+- A schedule’s plan reference is a **JSON string** in `content.jsonStr`:
+  `{"content":{"entrust":0,"name":…,"type":"qcClean","value":"<qcid>"},"router":"plan"}`;
+  `value` is the saved-plan `qcid` and is the only reliable schedule→plan join key.
+- A plan’s `content` is `;`-separated **ordered** room entries, each 9 `,`-separated fields,
+  split **keeping empty fields** (field 2 is legitimately `""`). Field 1 is the **room id**
+  (matches `getMapSet_V2` and the map polygons), field 3 was the repeat count in all observed
+  entries, and the entry order is the **plan order** (confirmed by the executed trace, E15).
+  Fields 0, 2, 4–8 are per-plan/per-room settings whose labels are **not proven** (two plans
+  shared a room order but differed in these fields). Preserve them raw; do not print guessed
+  meanings in the UI.
+- There is **no supported RCP that reports a running plan id**: `getCleanInfo*`,
+  `getCleanState*`, `getCleanPlan*` and V1 `getSched` all answer `20003 rcp not support`; the
+  REST clean-log API returned an empty log for this account; `getStats.type` was `""`. See E15
+  for what can be attributed without one.
+
+### E15 — mission attribution for a scheduled clean (M6)  ✅ schedule-content exact, trace prefix-only
+
+Same read-only capture as E14 (2026-11-03). The last completed clean was started by a schedule:
+
+| evidence | value |
+|---|---|
+| run trigger | `getWorkState.data.robotState.trigger == "schedule"` (persisted while idle) |
+| run start | `getStats.start = 1793694743` → **09:32:23 local**, i.e. **2 m 23 s** after the nominal schedule minute (09:30 local, Mon–Fri schedule, robot local time) |
+| run identity | `getStats.cid 474902523` == `getMapTrace.cleanId` → one run’s trace |
+| run stats | `area 47` m², `time 4380` s (73 min), `stopReason "0-0-0"`, `type ""` |
+| trace | **4,549 points / 23 pages**, 5 pen-up strokes, ≈421 m path; still readable while idle (outlives the run) |
+| executed room order | 8 planned rooms cleaned in the saved plan’s room **order**, then an extra full re-clean of the room that was only transited at plan position 3 |
+| plan identification | schedule `content.jsonStr` → `qcClean` qcid → saved plan with the same `qcid` (name and room order) |
+
+Attribution rules that follow (implemented in `server/mission.py`):
+
+1. **exact** — `robotState.trigger == "schedule"` **and** `stats.start` within a start window of
+   `[-2 min, +10 min]` around a schedule’s local occurrence ⇒ that schedule and the plan its
+   `content.jsonStr` references. The observed 2 m 23 s lateness is why a tolerance (not minute
+   equality) is required.
+2. **inferred** — for an app-started run (`trigger != "schedule"`) there is no plan id; if the
+   executed room order from the trace is a **non-empty prefix** of a saved plan’s room order
+   **and only one plan matches**, that plan is attributed with confidence `inferred`.
+   The trace order alone **cannot** identify the plan when several plans share a room order —
+   two of the three observed plans had the identical 8-room order — so an ambiguous match
+   attributes nothing (show the executed order only) rather than guessing.
+3. **trace is corroboration, not a validator** — a strict “all rooms once, in execution order,
+   exactly equal to the plan” check **fails** on the measured run because of the trailing
+   re-clean; the contract therefore uses the prefix test only. Why the robot re-cleaned that
+   room after the plan’s last room is **open** (mop-pass/edge re-clean, completion of a
+   partially cleaned room, or AI re-clean are candidates; one cleanId means one run).
+4. `getMapTrace` may grow while a run is in progress and is re-read on a 5 s poll while
+   cleaning; the run identity (`cleanId == stats.cid`) is what resets the mission.
+5. A run started **from the app** (not scheduled) still cannot be named exactly; observe one
+   read-only app-started run with `getWorkState` to see whether any push/field identifies it —
+   otherwise the inferred-prefix rule above (with its ambiguity limit) is the ceiling.
+
+Real-robot trace page details are in [`map-format.md`](map-format.md) §5. The M6 dashboard
+(`docs/mission-view-plan.md`) implements exactly the reads and rules above; every one of them
+is a `get*` read.

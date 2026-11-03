@@ -183,6 +183,27 @@ class MapCapabilities:
 
 
 @dataclass(frozen=True)
+class AutomationCapabilities:
+    """Which read-only automation/observation features the robot can answer.
+
+    All three are *reads*: saved plans (`getQuickCommand`), schedules (`getSched_V2`) and a
+    clean trace (`getMapTrace`). A brand that cannot answer them declares them absent; the hub
+    then says "not supported by this robot" instead of polling, and the UI hides the panels.
+    """
+
+    schedules: bool = False
+    plans: bool = False
+    trace: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schedules": self.schedules,
+            "plans": self.plans,
+            "trace": self.trace,
+        }
+
+
+@dataclass(frozen=True)
 class RobotCapabilities:
     """The full capability set of one connected robot."""
 
@@ -190,6 +211,7 @@ class RobotCapabilities:
     cleaning: CleaningCapabilities = field(default_factory=CleaningCapabilities)
     station: StationCapabilities = field(default_factory=StationCapabilities)
     map: MapCapabilities = field(default_factory=MapCapabilities)
+    automation: AutomationCapabilities = field(default_factory=AutomationCapabilities)
     raw_commands: bool = True
 
     def supports_drive(self, act: str) -> bool:
@@ -208,6 +230,7 @@ class RobotCapabilities:
             "cleaning": self.cleaning.as_dict(),
             "station": self.station.as_dict(),
             "map": self.map.as_dict(),
+            "automation": self.automation.as_dict(),
             "raw_commands": self.raw_commands,
         }
 

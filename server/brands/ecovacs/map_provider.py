@@ -75,7 +75,7 @@ class T90MapProvider:
     # -- payload helpers -------------------------------------------------------------
     async def _request(self, rcp: str, body: Any) -> dict[str, Any]:
         try:
-            reply = await self._link.send_map(rcp, body)
+            reply = await self._link.send_typed(rcp, body)
         except Exception as exc:  # noqa: BLE001 - surface a usable map error to the API
             raise MapProviderError(f"{rcp} failed: {type(exc).__name__}: {exc}") from exc
         code = reply_code(reply)

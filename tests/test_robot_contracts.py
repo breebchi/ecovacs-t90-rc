@@ -31,6 +31,7 @@ from server.robot import (  # noqa: E402
     EVENT_TYPES,
     ROBOT_KIND,
     ModelProfile,
+    AutomationCapabilities,
     BrandPlugin,
     BrandRegistry,
     CleaningCapabilities,
@@ -177,9 +178,23 @@ class CapabilityDictShapeTests(unittest.TestCase):
     def test_top_level_keys_are_stable(self) -> None:
         self.assertEqual(
             set(self.payload),
-            {"drive", "cleaning", "station", "map", "raw_commands"},
+            {"drive", "cleaning", "station", "map", "automation", "raw_commands"},
         )
         self.assertIs(self.payload["raw_commands"], True)
+
+    def test_automation_shape_defaults_to_absent(self) -> None:
+        # A brand must opt in to the read-only automation features explicitly.
+        self.assertEqual(
+            self.payload["automation"],
+            {"schedules": False, "plans": False, "trace": False},
+        )
+        caps = RobotCapabilities(
+            automation=AutomationCapabilities(schedules=True, plans=True, trace=True)
+        )
+        self.assertEqual(
+            caps.as_dict()["automation"],
+            {"schedules": True, "plans": True, "trace": True},
+        )
 
     def test_drive_shape_and_sorted_acts(self) -> None:
         drive = self.payload["drive"]
@@ -593,6 +608,9 @@ class ProtocolConformanceTests(unittest.TestCase):
             "map_provider",
             "start",
             "stop",
+            "refresh_state",
+            "read_automation",
+            "read_mission",
             "move",
             "stop_motion",
             "begin_turn",
@@ -663,7 +681,7 @@ class ProtocolConformanceTests(unittest.TestCase):
             "start",
             "stop",
             "send",
-            "send_map",
+            "send_typed",
             "on",
         }
         self.assertEqual(get_protocol_members(RobotLink), frozenset(expected))

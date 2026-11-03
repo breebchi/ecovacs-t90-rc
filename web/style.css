@@ -437,3 +437,214 @@ kbd {
   .activity-grid { grid-template-columns: 1fr; }
   .activity-history-card { grid-column: auto; }
 }
+
+/* ---- current mission (view-only, M6) ---- */
+.mission-panel { margin-bottom: 14px; }
+.mission-panel.is-active { border-color: rgba(53, 208, 186, .45); }
+.mission-panel.is-stale { opacity: .85; }
+.mission-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.mission-head h2 { margin: 0; }
+.mission-title { font-size: 15px; font-weight: 600; letter-spacing: .2px; }
+.mission-panel.is-active .mission-title { color: var(--accent); }
+.mission-source { text-transform: none; }
+.mission-source.warn { border-color: var(--warn); color: var(--warn); }
+.mission-source.ok { border-color: var(--ok); color: var(--ok); }
+.mission-readout {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+}
+.mission-readout .key {
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .6px;
+  font-size: 10px;
+}
+.mission-readout .val { font-variant-numeric: tabular-nums; }
+.mission-empty { color: var(--muted); font-size: 12.5px; padding: 6px 0 2px; }
+.mission-empty[hidden] { display: none; }
+.mission-body[hidden] { display: none; }
+.mission-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 12px; }
+.mission-card {
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.mission-card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.mission-card-label {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .7px;
+}
+.mission-stats {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.mission-progress {
+  height: 8px;
+  border-radius: 999px;
+  background: #0c1116;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.mission-progress-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-dim), var(--accent));
+  transition: width .35s ease;
+}
+.mission-panel[data-active="false"] .mission-progress-bar { background: var(--muted); opacity: .55; }
+.mission-rooms { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; padding: 0; }
+.room {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #0c1116;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.room.current { border-color: var(--accent); color: var(--accent); background: #13262b; }
+.room.done { border-color: rgba(78, 201, 123, .65); color: var(--ok); }
+.room.pending { border-style: dashed; }
+.room .room-count { color: inherit; opacity: .8; font-size: 10.5px; }
+.mission-current-room {
+  margin-top: 4px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mission-current-room.has-room { color: var(--accent); }
+.mission-curve {
+  display: block;
+  width: 100%;
+  height: 64px;
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #0c1116;
+}
+.mission-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  max-height: 176px;
+  overflow: auto;
+}
+.mission-timeline-row {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid #182129;
+  overflow-wrap: anywhere;
+}
+.mission-timeline-row:last-child { border-bottom: 0; }
+.mission-timeline-time { color: var(--muted); flex: none; }
+.mission-timeline-row[data-state="cleaning"] .mission-timeline-text { color: var(--accent); }
+.mission-timeline-row[data-state="paused"] .mission-timeline-text { color: var(--warn); }
+.mission-timeline-row[data-state="returning"] .mission-timeline-text { color: #8bb9e8; }
+.mission-timeline-row[data-state="docked"] .mission-timeline-text { color: var(--ok); }
+.mission-timeline-row[data-state="error"] .mission-timeline-text { color: #ff8a7a; }
+.mission-timeline-row[data-state="washing_mop"] .mission-timeline-text,
+.mission-timeline-row[data-state="drying_mop"] .mission-timeline-text,
+.mission-timeline-row[data-state="emptying_dustbin"] .mission-timeline-text { color: #8bb9e8; }
+
+/* ---- schedules & plans (view-only, M6) ---- */
+.schedule-panel { margin-top: 14px; }
+.schedule-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.schedule-head h2 { margin: 0; }
+.schedule-next { font-family: var(--mono); font-size: 12px; color: var(--text); }
+.schedule-note { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+.schedule-note.warn { color: var(--warn); }
+.schedule-note[hidden] { display: none; }
+.schedule-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 12px; }
+.schedule-card {
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.schedule-card-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.schedule-card-label {
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .7px;
+}
+.schedule-list, .plan-list { list-style: none; margin: 0; padding: 0; }
+.schedule-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 0;
+  border-bottom: 1px solid #182129;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.schedule-row:last-child { border-bottom: 0; }
+.schedule-time { color: var(--text); font-weight: 600; }
+.schedule-days { color: var(--muted); }
+.schedule-plan { color: var(--text); overflow-wrap: anywhere; }
+.schedule-badge { margin-left: auto; text-transform: none; }
+.schedule-next-run { color: var(--muted); font-variant-numeric: tabular-nums; }
+.schedule-row.disabled .schedule-time,
+.schedule-row.disabled .schedule-days,
+.schedule-row.disabled .schedule-plan,
+.schedule-row.disabled .schedule-next-run { color: #56636e; }
+.schedule-row.disabled .schedule-badge { border-color: #3a4a58; color: #7d8f9e; }
+.plan-row {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: space-between;
+  gap: 2px 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid #182129;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.plan-row:last-child { border-bottom: 0; }
+.plan-name { color: var(--text); overflow-wrap: anywhere; }
+.plan-count { color: var(--muted); text-align: right; font-size: 11px; }
+.plan-rooms { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
+.list-empty { color: var(--muted); font-size: 12px; padding: 4px 0; list-style: none; }
+
+/* ---- cleaned-path trace overlay toggle (M6) ---- */
+.trace-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.trace-toggle input { accent-color: var(--warn); }
+.trace-toggle input:disabled { cursor: not-allowed; }
+#trace-status { font-size: 11px; min-width: 0; }
+#trace-status.warn { color: var(--warn); }
+
+@media (max-width: 900px) {
+  .mission-grid, .schedule-grid { grid-template-columns: 1fr; }
+  .mission-readout { margin-left: auto; }
+}

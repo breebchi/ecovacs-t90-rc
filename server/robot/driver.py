@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 
+from .automation import AutomationSnapshot, CleanTrace, MissionReadout
 from .capabilities import RobotCapabilities
 from .commands import CommandResult
 from .events import EventSource
@@ -77,8 +78,14 @@ class RobotLink(Protocol):
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
         ...
 
-    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
-        """Map requests, which may need a typed command rather than the generic path."""
+    async def send_typed(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        """Reads whose reply must be *parsed* into events, not just returned.
+
+        Some replies only become events when the vendor SDK routes them through a typed
+        command class: on the T90 a generic `CustomCommand("getPos")` returns the raw reply
+        without publishing a pose, while a typed read both answers and emits. A link that
+        cannot do better may delegate to `send()`; the reply shape is the same.
+        """
         ...
 
     def on(
@@ -116,6 +123,51 @@ class RobotDriver(Protocol):
         ...
 
     async def stop(self) -> None:
+        ...
+
+    async def refresh_state(self) -> None:
+        """Pull the live pose and work state, publishing the canonical events.
+
+        The hub calls this while it tracks a motion. It exists because some firmwares push
+        nothing after a manual pulse: the command is acknowledged in ~100 ms, the robot drives
+        for several seconds, and a cache that only listens to pushes stays frozen at the pose
+        from before the hop. A drive read is therefore a *typed* read (`RobotLink.send_typed`),
+        so the reply becomes a `PositionsEvent`/`StateEvent` like any push would.
+
+        Best effort: a brand that cannot read state may do nothing. A link failure raises
+        `RobotCommandError`; the hub logs it and keeps tracking (the pose simply does not
+        update, so the tracker settles on its timeout).
+        """
+        ...
+
+    async def read_automation(self) -> AutomationSnapshot:
+        """Read saved plans and scheduled runs (view-only; no command is sent).
+
+        This is the read behind the schedules/plans panel: capability-gated by
+        `capabilities.automation.schedules`/`.plans` and implemented with the brand's
+        read-only RCPs. Raise `UnsupportedCommand` when the whole automation capability is
+        absent and `RobotCommandError` on a link/firmware failure; the hub polls it on
+        connect, on a transition into cleaning and every 60 s.
+
+        It publishes no canonical events: the answer is a snapshot the hub caches, so the
+        event vocabulary does not change.
+        """
+        ...
+
+    async def read_mission(self, previous_trace: CleanTrace | None = None) -> MissionReadout:
+        """Read the current/last run: the robot-reported trigger and the cleaned path.
+
+        `previous_trace` is the hub's last decoded `CleanTrace`; a brand may use it to page
+        only the new trace points instead of re-reading the whole trace (see the Ecovacs
+        implementation). Pass `None` to force a full read. `MissionReadout.stats` carries the
+        last-run `getStats` identity/data when the brand can read it (needed to adopt a
+        finished run after a gateway restart). Capability-gated by
+        `capabilities.automation.trace`; raises the same errors as `read_automation()`.
+
+        This is the read behind the current-mission panel and `GET /api/trace`: it is
+        view-only, publishes no canonical events, and does not send motion/clean/charge/set
+        commands either.
+        """
         ...
 
     async def move(self, act: str, *, heading: int | None = None) -> CommandResult:

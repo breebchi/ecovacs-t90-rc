@@ -42,6 +42,12 @@ async def read_state(session: aiohttp.ClientSession, base: str) -> dict:
         return await resp.json()
 
 
+async def read_trace(session: aiohttp.ClientSession, base: str, *, refresh: bool = False) -> dict:
+    url = f"{base}/api/trace" + ("?refresh=1" if refresh else "")
+    async with session.get(url) as resp:
+        return await resp.json()
+
+
 async def drain(ws: aiohttp.ClientWebSocketResponse, seconds: float) -> list[dict]:
     messages = []
     end = asyncio.get_running_loop().time() + seconds
@@ -489,7 +495,7 @@ async def main(base: str) -> int:
                 str(busy_robot.get("detail")),
             )
             await ws.send_json({"type": "rooms", "rooms": [2], "count": 1})
-            room_centre = (5800, 3000)  # simulator room 2 "Kitchen"
+            room_centre = (5800, 1700)  # simulator room 2 "Kitchen"
             state = {}
             for _ in range(30):
                 await asyncio.sleep(0.1)
@@ -674,6 +680,242 @@ async def main(base: str) -> int:
                 final_activity.get("available") is True,
                 str(final_activity.get("available")),
             )
+
+        print("M6: automation (schedules & plans) in state")
+        state = await read_state(session, base)
+        automation = state.get("automation") or {}
+        plans = {plan.get("qcid"): plan for plan in automation.get("plans") or []}
+        schedules = {entry.get("sid"): entry for entry in automation.get("schedules") or []}
+        check.expect(
+            "automation present with 2 plans",
+            len(plans) == 2,
+            str(sorted(key for key in plans if key)),
+        )
+        check.expect(
+            "automation present with 2 schedules",
+            len(schedules) == 2,
+            str(sorted(key for key in schedules if key)),
+        )
+        daily_plan = plans.get("9001") or {}
+        check.expect(
+            "plan 9001 is Sim Daily with rooms in simmaps order",
+            daily_plan.get("name") == "Sim Daily"
+            and [room.get("id") for room in daily_plan.get("rooms") or []] == [1, 2, 3],
+            json.dumps(daily_plan),
+        )
+        check.expect(
+            "plan room names resolve from the active map",
+            all(room.get("name") for room in daily_plan.get("rooms") or []),
+            json.dumps(daily_plan.get("rooms")),
+        )
+        check.expect(
+            "automation timezone is the robot timezone",
+            automation.get("timezone") == "Europe/Berlin",
+            str(automation.get("timezone")),
+        )
+        enabled_schedule = schedules.get("sim-1") or {}
+        disabled_schedule = schedules.get("sim-2") or {}
+        check.expect(
+            "enabled schedule has a next_run epoch",
+            enabled_schedule.get("enabled") is True
+            and isinstance(enabled_schedule.get("next_run"), (int, float)),
+            json.dumps(enabled_schedule),
+        )
+        check.expect(
+            "enabled schedule next_run_text is Mon-Fri 09:30",
+            enabled_schedule.get("next_run_text") == "Mon-Fri 09:30",
+            str(enabled_schedule.get("next_run_text")),
+        )
+        check.expect(
+            "disabled schedule is listed with no next_run",
+            disabled_schedule.get("enabled") is False
+            and disabled_schedule.get("next_run") is None,
+            json.dumps(disabled_schedule),
+        )
+        automation_caps = (state.get("capabilities") or {}).get("automation") or {}
+        check.expect(
+            "capabilities.automation is all true",
+            automation_caps
+            == {"schedules": True, "plans": True, "trace": True},
+            str(automation_caps),
+        )
+
+        print("M6: trace endpoint (cache + refresh)")
+        trace = await read_trace(session, base)
+        check.expect(
+            "GET /api/trace shape",
+            isinstance(trace.get("points"), list)
+            and {"clean_id", "mid", "total", "updated", "error"}
+            <= set(trace),
+            json.dumps({key: trace.get(key) for key in ("clean_id", "mid", "total", "error")}),
+        )
+        refreshed = await read_trace(session, base, refresh=True)
+        check.expect(
+            "GET /api/trace?refresh=1 is read-only and answers 200-shaped data",
+            isinstance(refreshed.get("points"), list)
+            and isinstance(refreshed.get("total"), int),
+            json.dumps({"total": refreshed.get("total"), "error": refreshed.get("error")}),
+        )
+
+        print("M6: simulated auto clean drives the mission view")
+        async with session.post(f"{base}/api/clean") as resp:
+            check.expect("POST /api/clean", resp.status == 200, str(resp.status))
+        mission = {}
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            mission = (await read_state(session, base)).get("mission") or {}
+            if mission.get("active") and mission.get("source") == "plan":
+                break
+        check.expect(
+            "mission becomes active for the simulated clean",
+            mission.get("active") is True,
+            json.dumps({key: mission.get(key) for key in ("active", "phase", "source")}),
+        )
+        check.expect(
+            "mission is attributed to an inferred saved plan",
+            (mission.get("attribution") or {}).get("kind") == "plan"
+            and (mission.get("attribution") or {}).get("confidence") == "inferred"
+            and (mission.get("attribution") or {}).get("qcid") == "9001",
+            json.dumps(mission.get("attribution")),
+        )
+        check.expect(
+            "mission plan room chips are served",
+            (mission.get("plan") or {}).get("qcid") == "9001"
+            and [room.get("id") for room in (mission.get("plan") or {}).get("rooms") or []]
+            == [1, 2, 3],
+            json.dumps(mission.get("plan")),
+        )
+        fractions = []
+        done_seen = set()
+        mission = {}
+        for _ in range(60):
+            await asyncio.sleep(0.5)
+            mission = (await read_state(session, base)).get("mission") or {}
+            progress = mission.get("progress") or {}
+            fractions.append(progress.get("fraction"))
+            done_seen.add(progress.get("rooms_done"))
+            if progress.get("rooms_done") == 3:
+                break
+        check.expect(
+            "mission progress advances 0 -> 1 -> 2 -> 3 rooms",
+            {1, 2, 3} <= done_seen,
+            f"fractions={fractions}",
+        )
+        fractions = [value for value in fractions if isinstance(value, (int, float))]
+        check.expect(
+            "progress fraction is monotonic and ends complete",
+            fractions == sorted(fractions) and fractions and fractions[-1] == 1.0,
+            str(fractions),
+        )
+        check.expect(
+            "mission samples evolve with the stats stream",
+            len(mission.get("samples") or []) >= 1
+            and isinstance((mission.get("stats") or {}).get("area"), (int, float)),
+            json.dumps(mission.get("samples")[:3]),
+        )
+        check.expect(
+            "mission current room is resolved from the pose/rooms",
+            mission.get("current_room") is None
+            or "id" in (mission.get("current_room") or {}),
+            json.dumps(mission.get("current_room")),
+        )
+        check.expect(
+            "mission trace summary is present",
+            (mission.get("trace") or {}).get("clean_id") is not None
+            and (mission.get("trace") or {}).get("total", 0) > 0,
+            json.dumps(mission.get("trace")),
+        )
+
+        print("M6: the cached trace grows while cleaning, in millimetres")
+        first_trace = await read_trace(session, base)
+        await asyncio.sleep(6.0)
+        second_trace = await read_trace(session, base)
+        check.expect(
+            "cached trace points grow during the clean",
+            second_trace.get("total", 0) >= first_trace.get("total", 0)
+            and second_trace.get("total", 0) > 0,
+            f"{first_trace.get('total')} -> {second_trace.get('total')}",
+        )
+        points = second_trace.get("points") or []
+        check.expect(
+            "trace points are [x, y, connected] triples",
+            bool(points)
+            and all(
+                isinstance(point, list)
+                and len(point) == 3
+                and isinstance(point[0], int)
+                and isinstance(point[1], int)
+                and point[2] in (0, 1)
+                for point in points[:100]
+            ),
+            str(points[:2]),
+        )
+        check.expect(
+            "trace coordinates are canonical millimetres",
+            bool(points)
+            and max(abs(point[0]) for point in points) > 1000
+            and max(abs(point[1]) for point in points) > 1000,
+            str(points[:2]),
+        )
+        check.expect(
+            "trace total is at least the accumulated points",
+            second_trace.get("total", 0) >= len(points),
+            f"total={second_trace.get('total')} points={len(points)}",
+        )
+
+        print("M6: stopping the clean keeps the last-run summary")
+        async with session.post(f"{base}/api/stop") as resp:
+            check.expect("POST /api/stop for the clean", resp.status == 200, str(resp.status))
+        stop_trace = await read_trace(session, base)
+        summary = {}
+        for _ in range(30):
+            await asyncio.sleep(0.5)
+            summary = (await read_state(session, base)).get("mission") or {}
+            if summary.get("active") is False:
+                break
+        check.expect(
+            "mission is inactive after the stop/dock",
+            summary.get("active") is False,
+            json.dumps({key: summary.get(key) for key in ("active", "phase")}),
+        )
+        check.expect(
+            "last-run summary keeps the plan and the executed room order",
+            (summary.get("plan") or {}).get("qcid") == "9001"
+            and summary.get("executed_rooms") == [1, 2, 3],
+            json.dumps(
+                {
+                    "plan": summary.get("plan"),
+                    "executed": summary.get("executed_rooms"),
+                }
+            ),
+        )
+        check.expect(
+            "last-run progress stays complete after the return",
+            (summary.get("progress") or {}).get("rooms_done") == 3
+            and (summary.get("progress") or {}).get("fraction") == 1.0,
+            json.dumps(summary.get("progress")),
+        )
+        check.expect(
+            "last-run stats/samples survive the return",
+            bool(summary.get("samples")) and summary.get("stats") is not None,
+            json.dumps({"samples": len(summary.get("samples") or []), "stats": summary.get("stats")}),
+        )
+        frozen = await read_trace(session, base)
+        await asyncio.sleep(3.0)
+        frozen_again = await read_trace(session, base)
+        check.expect(
+            "trace is frozen after the run (same clean id and total)",
+            frozen.get("clean_id") == frozen_again.get("clean_id")
+            and frozen.get("total") == frozen_again.get("total"),
+            f"{frozen.get('clean_id')}/{frozen.get('total')} vs "
+            f"{frozen_again.get('clean_id')}/{frozen_again.get('total')}",
+        )
+        check.expect(
+            "stopped trace keeps the run's data",
+            (frozen.get("clean_id") or "").startswith("sim-")
+            and frozen.get("total") == stop_trace.get("total"),
+            f"{stop_trace.get('clean_id')}/{stop_trace.get('total')}",
+        )
 
     print()
     if check.failed:

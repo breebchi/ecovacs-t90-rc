@@ -22,12 +22,14 @@ class SimulatedRoomTests(unittest.TestCase):
         centres = {room["id"]: (room["center_x_mm"], room["center_y_mm"]) for room in rooms}
         self.assertEqual(centres, simmaps.SIM_ROOM_CENTRES)
         self.assertEqual(simmaps.SIM_ROOM_CENTRES[1], (2000, 3000))
-        self.assertEqual(simmaps.SIM_ROOM_CENTRES[2], (5800, 3000))
+        self.assertEqual(simmaps.SIM_ROOM_CENTRES[2], (5800, 1700))
+        self.assertEqual(simmaps.SIM_ROOM_CENTRES[3], (5800, 4400))
 
     def test_free_clean_parser_finds_the_first_known_room(self) -> None:
         self.assertEqual(simmaps.parse_free_clean_room("1,2"), 2)
         self.assertEqual(simmaps.parse_free_clean_room("3,2;1,1"), 2)
         self.assertEqual(simmaps.parse_free_clean_room("2, 1"), 1)  # spaces tolerated
+        self.assertEqual(simmaps.parse_free_clean_room("1,3"), 3)
         self.assertIsNone(simmaps.parse_free_clean_room("1,99"))
         self.assertIsNone(simmaps.parse_free_clean_room("junk"))
         self.assertIsNone(simmaps.parse_free_clean_room("1"))
@@ -35,7 +37,7 @@ class SimulatedRoomTests(unittest.TestCase):
 
     def test_free_clean_parser_preserves_every_known_room(self) -> None:
         self.assertEqual(simmaps.parse_free_clean_rooms("1,2"), [2])
-        self.assertEqual(simmaps.parse_free_clean_rooms("1,1;1,2"), [1, 2])
+        self.assertEqual(simmaps.parse_free_clean_rooms("1,1;1,2;1,3"), [1, 2, 3])
         self.assertEqual(simmaps.parse_free_clean_rooms("2,2;1,1"), [2, 1])
         self.assertEqual(simmaps.parse_free_clean_rooms("1,1;1,1"), [1])  # duplicates
         self.assertEqual(simmaps.parse_free_clean_rooms("1,99;1,2"), [2])  # unknown skipped

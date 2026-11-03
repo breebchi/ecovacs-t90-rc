@@ -21,6 +21,8 @@ from deebot_client.api_client import ApiClient
 from deebot_client.authentication import Authenticator
 from deebot_client.commands.json.custom import CustomCommand
 from deebot_client.commands.json.map import GetCachedMapInfo, GetMapInfoV2, GetMapSetV2
+from deebot_client.commands.json.pos import GetPos
+from deebot_client.commands.json.work_state import GetWorkState
 from deebot_client.device import Device
 from deebot_client.exceptions import DeviceVerificationRequiredError
 from deebot_client.hardware import get_static_device_info
@@ -137,27 +139,55 @@ class CloudLink:
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
         if self._device is None:
             raise RuntimeError("link not started")
-        return await self._device.execute_command(CustomCommand(rcp, body))
+        reply = await self._device.execute_command(CustomCommand(rcp, body))
+        return self._require_reply(rcp, reply)
 
-    async def send_map(self, rcp: str, body: Any = None) -> dict[str, Any]:
-        """Map RCPs via the library's typed commands.
+    async def send_typed(self, rcp: str, body: Any = None) -> dict[str, Any]:
+        """Run a read through its typed command so the reply becomes events.
 
-        `CustomCommand` re-dispatches every reply through the message layer; for
-        `getMapSet_V2` that hits a stale V1-shaped handler and logs a spurious parse error.
-        The typed commands parse the real V2 shapes and emit the normal map/rooms events.
+        deebot-client's typed commands both answer and publish: `GetPos` notifies
+        `PositionsEvent`, `GetWorkState` (via its `OnWorkState` handler) notifies
+        `StateEvent`/`StationEvent`, the map commands notify the map/rooms events. A generic
+        `CustomCommand` only notifies `CustomCommandEvent`, which is why the hub's motion
+        tracker must not use `send()` for these reads. Unknown RCPs fall back to `send()`.
         """
         if self._device is None:
             raise RuntimeError("link not started")
-        args = body if isinstance(body, dict) else {}
-        if rcp == "getCachedMapInfo":
-            command = GetCachedMapInfo()
-        elif rcp == "getMapInfo_V2":
-            command = GetMapInfoV2(str(args.get("mid", "")))
-        elif rcp == "getMapSet_V2":
-            command = GetMapSetV2(str(args.get("mid", "")), str(args.get("type", "ar")))
-        else:
+        command = self._typed_command(rcp, body)
+        if command is None:
             return await self.send(rcp, body)
-        return await self._device.execute_command(command)
+        reply = await self._device.execute_command(command)
+        return self._require_reply(rcp, reply)
+
+    @staticmethod
+    def _require_reply(rcp: str, reply: Any) -> dict[str, Any]:
+        """Reject the empty response deebot-client returns when a command never arrived.
+
+        `Command.execute` swallows transport errors (the HTTP relay can reset the
+        connection) and returns `device_reached=False` with `raw_response={}`; its public
+        `Device.execute_command` discards that flag. Treating `{}` as a success is how a
+        swallowed `move`/`charge` looked accepted with code `0` (measured: a forward pulse
+        logged `code: None` never moved the robot). A real reply always carries an envelope.
+        """
+        if isinstance(reply, dict) and reply:
+            return reply
+        raise RuntimeError(f"{rcp}: no reply from the robot (transport failure)")
+
+    @staticmethod
+    def _typed_command(rcp: str, body: Any) -> Any:
+        """Build the deebot-client command for a typed read (`None` = not a typed read)."""
+        args = body if isinstance(body, dict) else {}
+        if rcp == "getPos":
+            return GetPos()
+        if rcp == "getWorkState":
+            return GetWorkState()
+        if rcp == "getCachedMapInfo":
+            return GetCachedMapInfo()
+        if rcp == "getMapInfo_V2":
+            return GetMapInfoV2(str(args.get("mid", "")))
+        if rcp == "getMapSet_V2":
+            return GetMapSetV2(str(args.get("mid", "")), str(args.get("type", "ar")))
+        return None
 
     def on(self, event_type: type, callback: Any) -> Any:
         self._pending.append((event_type, callback))

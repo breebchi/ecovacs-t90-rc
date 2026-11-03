@@ -17,9 +17,13 @@ and 10 are the map of that seam.
 ## 1. One picture
 
 ```text
- browser (web/)
-     │  HTTP + WebSocket, one stable JSON contract
-     ▼
+ browser (web/)                        AI agent host (Claude Desktop / Code / …)
+     │  HTTP + WebSocket                   │  MCP: stdio, or streamable HTTP
+     │  one stable JSON contract           ▼
+     │                              server/mcp_server/   outside the core: an HTTP client
+     │                                  │                of the seam, it owns no robot session
+     │                                  │  the same HTTP routes the browser uses
+     ▼                                  ▼
  FastAPI seam (server/main.py)
      │  routes, drive lease, WS dispatch, static files
      ▼
@@ -43,12 +47,17 @@ and 10 are the map of that seam.
  Ecovacs cloud (REST + ngiot MQTT/TLS)  ──►  robot / charging station
 ```
 
-Two arrows matter most:
+Three arrows matter most:
 
 * **down to a brand:** the hub never imports `deebot_client` or anything under
   `server.brands`.
 * **up to the browser:** `/api/state` and the WS frames are the same shapes for every brand.
   The UI decides what to offer from `state.capabilities`, never from brand/model names.
+* **sideways to the MCP bridge:** `server/mcp_server/` sits *outside* the core and is a plain
+  HTTP client of the seam, like a script or Home Assistant. It holds no robot session and is
+  not imported by `server/main.py`; the robot broker allows exactly one session per device, so
+  the gateway must keep owning it. The bridge exists to put the same routes in front of an AI
+  agent, not to add a second driver.
 
 The simulated robot is still a real `RobotDriver`: `SimulatedLink` sits where `CloudLink`
 does, so the same `EcovacsDriver`, `EventBus` and `MapService` code path runs in
@@ -62,15 +71,17 @@ simulation. `--simulate` exercises the production translation layer, not a shado
 |---|---|---|---|
 | UI | `web/` | nothing (plain browser JS) | rendering, capability-driven controls, drive lease display |
 | API seam | `server/main.py` | `server.config`, `server.env`, `server.hub`, `server.robot`; imports `server.brands` **once** to register plugins | routes, WS messages, lease, static files |
-| Core | `server/hub.py`, `server/map_service.py`, `server/activity.py` | `server.config`, `server.robot`, `server.env` (main only) | safety, orchestration, state, cache, activity model |
+| Core | `server/hub.py`, `server/map_service.py`, `server/activity.py`, `server/mission.py` | `server.config`, `server.robot`, `server.env` (main only) | safety, orchestration, state cache, activity model, current-mission/attribution and schedule next-run model |
 | Contracts | `server/robot/` | stdlib only (and `server.config` in `brand.py`/`registry.py`) | interfaces, canonical vocabulary, dataclasses, the model-family types (`DeviceMatch`/`ModelProfile`/`ModelCatalog`) |
 | Brand package | `server/brands/ecovacs/` | `server.robot`, `server.config`, `server.env`, `server.activity`, `deebot-client` | vendor translation, link, model catalogue (generations/dialects), map decoding |
 | Link | brand-local | vendor SDK / sockets / fake | one request/event channel |
+| MCP bridge | `server/mcp_server/` | stdlib + the MCP SDK; `server.env` only to load `.env` | no robot session: translates MCP tool calls into HTTP calls on the seam |
 
 The rule, enforced by review rather than an import hook:
 
-> `server/hub.py`, `server/main.py`, `server/map_service.py` and `server/activity.py` may
-> import `server.robot` and `server.config` — never `server.brands.*`.
+> `server/hub.py`, `server/main.py`, `server/map_service.py`, `server/activity.py` and
+> `server/mission.py` may import `server.robot` and `server.config` — never
+> `server.brands.*`.
 
 `server/brands/__init__.py` is the only module that imports a brand package, and
 `server/main.py` calls it once before constructing the hub:
@@ -98,11 +109,11 @@ reviewed as such.
 
 | Name | File | Implemented by | Consumed by | Purpose |
 |---|---|---|---|---|
-| `RobotDriver` | `server/robot/driver.py` | `EcovacsDriver`, test `FakeDriver` | `RobotHub` | the whole of what the hub knows about a robot: identity, capabilities, events, map provider, lifecycle and every command |
+| `RobotDriver` | `server/robot/driver.py` | `EcovacsDriver`, test `FakeDriver` | `RobotHub` | the whole of what the hub knows about a robot: identity, capabilities, events, map provider, lifecycle, every command, the best-effort `refresh_state()` live read the motion tracker uses, and the two read-only observation reads `read_automation()`/`read_mission()` the M6 pollers use |
 | `EventSource` | `server/robot/events.py` | `EventBus` (Ecovacs), `FakeEventBus` | `RobotHub` | canonical events; `on()` returns an unsubscribe function and is safe before `start()` |
 | `MapProvider` | `server/robot/driver.py` | `T90MapProvider`, `FakeMapProvider` | generic `MapService` (injected via the hub) | `active_map()` returns a `MapDescriptor` or `None`; `load_scene(descriptor)` returns the scene mapping |
 | `MapDescriptor` | `server/robot/driver.py` | returned by a `MapProvider` | `MapService` | which floorplan is active and an opaque, JSON-serializable `revision` used as the cache key |
-| `RobotLink` | `server/robot/driver.py` | `CloudLink`, `SimulatedLink`, `FakeRobotLink` | a brand driver only | brand-internal request/event seam: `start`/`stop`, `send`, `send_map`, `on`, `simulated`, `device_class`, `device_info` |
+| `RobotLink` | `server/robot/driver.py` | `CloudLink`, `SimulatedLink`, `FakeRobotLink` | a brand driver only | brand-internal request/event seam: `start`/`stop`, `send`, `send_typed` (a read whose reply must be parsed into events), `on`, `simulated`, `device_class`, `device_info` |
 | `BrandPlugin` | `server/robot/brand.py` | `EcovacsBrand`, `FakeBrandPlugin` | `BrandRegistry` | factory: `name`, `display_name`, `supports_simulation`, `known_models()`, `create_driver(settings)` |
 | `BrandRegistry` | `server/robot/registry.py` | provided | `main.py`, `/api/brands` | name → plugin lookup; rejects a simulated run on a brand that cannot simulate; `describe()`/`describe_brands()` render the model catalogues |
 | `DeviceMatch` | `server/robot/models.py` | brand model catalogues | `ModelProfile`/`ModelCatalog` | how a discovered robot is recognised: exact `device_classes` and/or case-insensitive `model_patterns`; an empty matcher never matches |
@@ -111,6 +122,8 @@ reviewed as such.
 | `ProfileResolution` | `server/robot/models.py` | returned by `ModelCatalog.resolve` | brand driver → `RobotIdentity` | the chosen profile plus `matched`/`forced`; `supported` = matched or forced, otherwise the profile was borrowed |
 | `RobotIdentity` | `server/robot/identity.py` | returned by a driver | hub → `state.device` | brand, name, model, device class/id, ui logic, simulated, plus `profile`, `profile_label`, `protocol`, `profile_verified`, `profile_supported` |
 | `RobotCapabilities` | `server/robot/capabilities.py` | built by a brand (often from its model profile) | hub (`state.capabilities`, command validation) and the UI | what the robot can do, as data |
+| automation vocabulary | `server/robot/automation.py` | returned by a brand's `read_automation()`/`read_mission()` | hub, `server/mission.py`, `/api/state`, `/api/trace` | read-only observation dataclasses: `Schedule`, `CleanPlan`, `PlanRoom`, `AutomationSnapshot`, `CleanTrace`, `TracePoint`, `MissionReadout`. No command is expressed here; a brand fills them from its own `get*` RCPs |
+| `MissionTracker` | `server/mission.py` | pure model, no asyncio/clock of its own | hub (fed with the activity snapshot, pose, map polygons and `now`) | current-mission state: session identity, exact/inferred plan attribution, per-room done/current/pending, progress, stats samples (capped), executed room order, schedule next-run arithmetic |
 | `CommandResult` | `server/robot/commands.py` | returned by every driver command | hub command log / `/api/raw` | decoded reply **plus** the wire `rcp`/`body` that actually went out |
 | canonical events | `server/robot/events.py` | produced by an adapter (`EventBus`) | hub → state, activity, WS | vendor-free dataclasses: battery, state, positions, map info, rooms, work mode, station state, stats, error, availability |
 
@@ -164,11 +177,10 @@ order the UI renders the picker in, so a capability subset stays in a determinis
 
 ```text
 connected, simulated, device, battery, state, work_mode, position, station, rooms,
-map, driving, error, limits, activity, log
+map, driving, motion, error, limits, activity, automation, mission, log
 ```
 
-Two additions:
-
+The additions (M5/M6):
 * **`device`** is `RobotIdentity.as_dict()`:
   `{brand, did, name, class, model, ui_logic, simulated, profile_supported, profile,
   profile_label, protocol, profile_verified}`. The key names `did` and `class` are kept
@@ -197,6 +209,7 @@ Two additions:
     },
     "station": {"available": true},
     "map": {"available": true, "units": "mm", "rooms": true},
+    "automation": {"schedules": true, "plans": true, "trace": true},
     "raw_commands": true
   }
   ```
@@ -205,6 +218,33 @@ Two additions:
   `limits` is unchanged in shape and is derived from the capability set plus the settings:
   `{watchdog_ms, min_move_interval_ms, pulse_gap_ms, turn_rate_deg_s, turn_step_deg}`. The
   JavaScript only ever *reads* state; the server is the single writer.
+* **`motion`** is the hub's physical-motion tracker (see §6): `null` until the first tracked
+  command, then `{active, kind, started, elapsed_s, quiet_s, refresh_errors, start_position,
+  settled, timeout, retried, moved, reconciled_state, distance_mm, heading_change_deg}`.
+  While a track runs `active` is the truthful answer to "is it still moving?"; when it ends
+  the final summary stays in `state.motion` (`active: false`) until the next command replaces
+  or clears it. `distance_mm`/`heading_change_deg` are measured from the pose at tracking
+  start to the final pose; `retried` says the ignored `charge` was re-sent; `reconciled_state`
+  says docked/idle was rewritten from the live pose. It is tracking data, not a command log:
+  live reads are not appended to `state.log`.
+
+* **`automation`** is the read-only schedules/plans payload: the plans and schedules a brand
+  reported, their room names resolved against the active map, `timezone`, `fetched`, and an
+  `error` string instead of an exception (`"not supported by this robot"` when the profile has
+  no automation capability). `next_run`/`next_run_text` are recomputed from the caller's clock
+  on every state read, so the panel's "next in …" never goes stale.
+* **`mission`** is the pure `MissionTracker` snapshot (`server/mission.py`): `active`, `phase`,
+  session `clean_id`/`started`, robot-reported `trigger`, `source`,
+  `attribution {kind, sid|qcid, confidence}` (exact schedule or inferred plan), the attributed
+  `plan` with per-room `done|current|pending`, `executed_rooms`, `current_room`,
+  `progress {rooms_total, rooms_done, fraction}`, `stats`, the capped `samples` curve and a
+  `trace` summary. No new WS message and no send: the hub feeds it from the same read-only
+  reads the pollers use.
+* **`GET /api/trace`** (read-only, GET only) returns the cached decoded cleaned path
+  (`{clean_id, mid, total, points: [[x, y, connected], …], updated, error}`, millimetres and
+  pen-up flags); `?refresh=1` forces one fresh `getMapTrace` read. It is deliberately outside
+  the WS frames so the mission state stays small, and it is capability-gated (409 when the
+  profile has no trace, 503 when disconnected).
 
 A disconnected gateway still answers exactly `{"connected": false, "device": {}, "log": []}`
 — no capabilities, because there is no robot to describe. The browser treats "absent" as "no
@@ -213,8 +253,12 @@ capability information" and keeps its pre-capability behaviour rather than hidin
 WebSocket frames are `{"type": "state", "is_driver": bool, ...state}`; the drive lease is
 unchanged (one driver connection, everyone else read-only, `{"type":"claim"}` takes it).
 Messages are unchanged: `drive`, `turn`, `stop`, `goto`, `charge`, `rooms`, `mode`,
-`clean`, `raw`, `claim`. The same commands exist as HTTP routes for scripts; the UI uses
-the WS except for `POST /api/disconnect` and the initial `GET /api/state`.
+`clean`, `raw`, `claim`. The same commands exist as HTTP routes for scripts — `POST
+/api/drive/{act}`, `/api/turn`, `/api/stop`, `/api/goto`, `/api/rooms`, `/api/mode`,
+`/api/clean`, `/api/raw`, and, added with the MCP milestone, `/api/charge` (return to
+station; previously WS-only). The read-only views added their own GETs rather than a WS
+message: `GET /api/map`, `GET /api/brands` and, since M6, `GET /api/trace`. The UI uses the
+WS except for `POST /api/disconnect`, the read-only GETs and the initial `GET /api/state`.
 
 The command routes now answer **400** when a drive act, work mode, clean type or raw escape
 hatch is not in the robot's capabilities, instead of passing the command to a firmware that
@@ -286,9 +330,12 @@ Ordering is the contract, not an accident:
    connection is not lost.
 3. Connecting stays read-only. When the Ecovacs link attaches the adapter native listeners,
    `deebot-client`'s model profile subscribes its own refresh commands (work state, stats,
-   battery, pose, map); the gateway adds no polling loop and sends no motion command. The hub
-   then loads the map through `MapService`. If the link cannot start, the driver detaches its
-   adapter and tears the link down so a failed `/api/connect` can be retried cleanly.
+   battery, pose, map); the gateway adds no polling loop at connect time and sends no motion
+   command. The hub then loads the map through `MapService`. If the link cannot start, the
+   driver detaches its adapter and tears the link down so a failed `/api/connect` can be
+   retried cleanly. The one polling loop the gateway owns is the *motion tracker*: after a
+   manual move/turn or a return command it calls `driver.refresh_state()` (typed `getPos` +
+   `getWorkState` reads, so the replies become canonical events) until the pose is quiet.
 
 Every canonical event is applied to the cached state and the activity tracker, then the hub
 broadcasts the whole state object to every WS queue. A slow or dead browser cannot block a
@@ -299,6 +346,16 @@ turn sequence runs, and `ActivityTracker` reports `manual` (+ the act as detail)
 recording that as a robot transition. Robot state events received meanwhile update the
 reported state underneath; clearing the overlay restores it and records exactly one history
 entry. `state.driving` is still the field the UI disables room confirmation with.
+
+`state.driving` is command-level and clears when the RCP is acknowledged; `state.motion` is
+physical and clears when the pose has been quiet for long enough. They exist separately
+because on the measured T90 a manual pulse is acknowledged in ~100 ms and then drives for
+~5 s without pushing anything: the hub polls typed `getPos`/`getWorkState` reads
+(`RobotDriver.refresh_state()`), keeps `state.position`/`at_station` truthful while the robot
+moves, and only then rewrites the coarse `docked`/`idle` state from the live pose. A
+pulse train or held turn is one tracked motion even across its internal gap; a return uses
+the same tracker with a longer bound. A tracker that cannot read the pose never claims
+"quiet": it stops at its timeout with `settled: false`.
 
 ---
 
@@ -320,8 +377,8 @@ RobotDriver (EcovacsDriver)
    │ capability gate -> UnsupportedCommand if absent
    │ translate canonical names to the profile's wire names (ModelProfile)
    ▼
-RobotLink.send / send_map
-   │ RCP + body
+RobotLink.send / send_typed
+   │ RCP + body (typed reads become events)
    ▼
 cloud / simulated robot
    │ reply
@@ -353,6 +410,9 @@ The safety rules in the hub are unchanged by the refactor and stay brand-indepen
 * **stop is never throttled;**
 * **pulse gap:** a repeated discrete `move` waits `effective_pulse_gap_s` (the settings
   override, else the capability) between pulses;
+* **physical settle:** after a manual move/turn or a return, the hub tracks the live pose
+  until it is quiet (`state.motion`) instead of trusting the ack, so a second command cannot
+  race a hop the robot is still driving;
 * **startup is read-only:** connecting sends only the profile's state/map queries;
 * **shutdown sends a stop only if a manual sequence is actually running** — an idle robot is
   not nudged;
@@ -573,5 +633,6 @@ capabilities, tests) is in [`adding-a-brand.md`](adding-a-brand.md).
 | [`protocol.md`](protocol.md) | the measured Ecovacs ngiot protocol: transport, topics, RCP payloads, error codes |
 | [`map-format.md`](map-format.md) | the measured `getMapInfo_V2`/`getMapSet_V2` schema and the decoder |
 | [`activity-view-plan.md`](activity-view-plan.md) | the current-activity contract and simulator model |
+| [`mcp.md`](mcp.md) | the MCP bridge: AI-client setup, the 14 tools, and its safety model |
 | `server/robot/__init__.py` | the interface package docstring: contracts, SOLID summary, what to import |
 | `tests/support.py` | `FakeDriver`, `FakeEventBus`, `FakeMapProvider`, `FakeBrandPlugin`, `FakeRobotLink` — the executable version of these contracts |

@@ -6,7 +6,8 @@ recording driver (no robot, no network) and pin:
 * pulse sequences: one move per pulse, separated by the configured gap, with the overlay;
 * stop: immediate, never throttled, cancels the sequence;
 * turns: begin -> hold -> end for hold-turn robots, no hold/end for instant-angle robots;
-* the watchdog: a quiet drive is stopped with the driver stop_motion() verb;
+* the watchdog: a stale driving overlay is stopped with the driver stop_motion() verb, and
+  a bounded sequence (pulse train / hold turn) is exempt because it stops itself;
 * panic stop: stop first, then stop the clean only when the robot was cleaning/returning;
 * capability validation: goto/rooms/mode/drive/raw rejected with UnsupportedCommand or
   ValueError, and autonomous commands interrupt a running manual pulse with stop_motion();
@@ -362,6 +363,41 @@ class TurnTests(HubTestCase):
 
         asyncio.run(scenario())
 
+    def test_failed_end_turn_sends_a_fallback_stop(self) -> None:
+        # The hold's only stop is end_turn. If that command raises or the firmware rejects
+        # it, a robot whose turn does not self-terminate can keep rotating (the watchdog now
+        # correctly exempts a bounded hold), so the hub must fall back to an explicit stop
+        # instead of masking the failure.
+        capabilities = RobotCapabilities(motion=MotionCapabilities(turn_rate_deg_s=360.0))
+
+        for mode in ("raise", "reject"):
+            with self.subTest(mode=mode):
+
+                async def scenario(mode: str = mode) -> None:
+                    hub, driver = self.make(capabilities=capabilities)
+                    if mode == "raise":
+                        driver.fail_methods.add("end_turn")
+                    else:
+                        driver.results["end_turn"] = CommandResult(
+                            rcp="move", body={"act": "stop"}, code=500, message="rejected"
+                        )
+                    await hub.start()
+                    try:
+                        await hub.turn("left", 90)  # 90 / 360 = 0.25 s hold
+                        self.assertTrue(
+                            await wait_until(
+                                lambda: len(driver.calls("end_turn")) == 1
+                                and len(driver.calls("stop_motion")) == 1,
+                                timeout=2.0,
+                            )
+                        )
+                        self.assertEqual(len(driver.calls("stop_motion")), 1)
+                        self.assertIsNone(hub.state["driving"])
+                    finally:
+                        await hub.close()
+
+                asyncio.run(scenario())
+
     def test_instant_turn_sends_no_hold_and_no_end(self) -> None:
         capabilities = RobotCapabilities(
             motion=MotionCapabilities(turn_style="instant", turn_rate_deg_s=None)
@@ -382,16 +418,15 @@ class TurnTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_watchdog_stops_a_quiet_drive_with_stop_motion(self) -> None:
-        # A 1 deg/s turn makes the 90 degree hold effectively infinite; the watchdog is the
-        # only thing that can stop it.
-        capabilities = RobotCapabilities(motion=MotionCapabilities(turn_rate_deg_s=1.0))
-
+        # The watchdog is the last line of defence for a *stale driving overlay*: motion the
+        # hub believes is happening but no bounded sequence is progressing. Put the hub in
+        # exactly that state (a hold turn is now correctly exempt; see the turn tests below).
         async def scenario() -> None:
-            hub, driver = self.make(capabilities=capabilities, watchdog_s=0.12)
+            hub, driver = self.make(watchdog_s=0.12)
             await hub.start()
             try:
-                await hub.turn("left", 90)
-                self.assertEqual(hub.state["driving"], "turnLeft")
+                hub._set_driving("forward")
+                hub._last_input = time.monotonic() - 1.0
                 self.assertTrue(
                     await wait_until(
                         lambda: "stop_motion" in driver.method_names()
@@ -402,6 +437,33 @@ class TurnTests(HubTestCase):
                 self.assertEqual(driver.calls("stop_motion"), [((), {})])
                 self.assertNotIn("move", driver.method_names())
                 self.assertIn("watchdog", hub.state["error"] or "")
+            finally:
+                await hub.close()
+
+        asyncio.run(scenario())
+
+    def test_long_hold_turn_is_not_cut_short_by_the_watchdog(self) -> None:
+        # Default T90 watchdog is 1.5 s and the measured rate is 51.4 deg/s, so any turn
+        # over ~77 degrees holds longer than the watchdog. That hold is server-side work
+        # ending in end_turn (a stop), not a client that went quiet: it must complete.
+        capabilities = RobotCapabilities(motion=MotionCapabilities(turn_rate_deg_s=200.0))
+
+        async def scenario() -> None:
+            hub, driver = self.make(capabilities=capabilities, watchdog_s=0.12)
+            await hub.start()
+            try:
+                await hub.turn("left", 90)  # 90 / 200 = 0.45 s hold, well past the watchdog
+                self.assertEqual(hub.state["driving"], "turnLeft")
+                self.assertTrue(
+                    await wait_until(
+                        lambda: hub.state["driving"] is None
+                        and len(driver.calls("end_turn")) == 1,
+                        timeout=2.0,
+                    )
+                )
+                self.assertEqual(driver.calls("stop_motion"), [])
+                self.assertNotIn("watchdog", hub.state["error"] or "")
+                self.assertEqual(len(driver.calls("begin_turn")), 1)
             finally:
                 await hub.close()
 

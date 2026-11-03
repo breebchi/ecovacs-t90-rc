@@ -43,6 +43,7 @@ from server.robot.capabilities import (
     MAP_UNITS,
     MOTION_STYLES,
     TURN_STYLES,
+    AutomationCapabilities,
     CleaningCapabilities,
     MapCapabilities,
     MotionCapabilities,
@@ -90,6 +91,13 @@ class EcovacsModel:
     #: Whether `clean_V2` with `stop_and_return` exists; else stop falls back to go_home.
     stop_clean_supported: bool = True
     raw_supported: bool = True
+    # -- read-only automation observation (schedules/plans/trace) ---------------------
+    #: `getSched_V2` is answered and parsed.
+    automation_schedules: bool = False
+    #: `getQuickCommand` is answered and parsed.
+    automation_plans: bool = False
+    #: `getMapTrace` is answered and decoded.
+    automation_trace: bool = False
 
     def __post_init__(self) -> None:
         unknown = set(self.drive_acts) - set(CANONICAL_DRIVE_ACTS)
@@ -165,6 +173,11 @@ class EcovacsModel:
                 units=self.map_units,
                 rooms=self.map_rooms,
             ),
+            automation=AutomationCapabilities(
+                schedules=self.automation_schedules,
+                plans=self.automation_plans,
+                trace=self.automation_trace,
+            ),
             raw_commands=self.raw_supported,
         )
 
@@ -224,6 +237,11 @@ T90_MODEL = _declare(
         station_supported=True,
         stop_clean_supported=True,
         raw_supported=True,
+        # Measured read-only on the T90 (fw 1.103.0): getSched_V2, getQuickCommand and
+        # getMapTrace all answer; the gateway only ever reads them.
+        automation_schedules=True,
+        automation_plans=True,
+        automation_trace=True,
     )
 )
 
@@ -276,6 +294,12 @@ LEGACY_MODEL = _declare(
         # go_home.
         stop_clean_supported=False,
         raw_supported=True,
+        # The older dialect's schedules/plans/trace RCPs were never measured: declare the
+        # read-only automation capability absent rather than guessing a payload that would
+        # answer 20003 (the driver refuses before sending).
+        automation_schedules=False,
+        automation_plans=False,
+        automation_trace=False,
     )
 )
 

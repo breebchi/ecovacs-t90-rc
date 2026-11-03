@@ -44,7 +44,7 @@ def _cached(**changes: object) -> dict:
 
 def _t90_link(cached: dict | None = None) -> FakeRobotLink:
     link = FakeRobotLink()
-    link.map_responses = {
+    link.typed_responses = {
         "getCachedMapInfo": cached
         if cached is not None
         else simmaps.cached_map_info_reply(),
@@ -79,21 +79,21 @@ class T90MapServiceTests(unittest.TestCase):
                     scene["counts"],
                     {
                         "outline_entries": 1,
-                        "room_polygons": 2,
+                        "room_polygons": 3,
                         "blockline_polygons": 2,
-                        "rooms": 2,
+                        "rooms": 3,
                     },
                 )
                 self.assertEqual(
                     [(room["id"], room["name"]) for room in scene["rooms"]],
-                    [(1, "Living room"), (2, "Kitchen")],
+                    [(1, "Living room"), (2, "Kitchen"), (3, "Bedroom")],
                 )
                 self.assertEqual(len(scene["layers"]["outline"][0]["points"]), 5)
                 self.assertTrue(scene["layers"]["room"][0]["closed"])
                 self.assertEqual(scene["payload"]["info_compression"], "zstd")
                 self.assertEqual(scene["source"], "live")
                 self.assertEqual(
-                    link.sent_map,
+                    link.sent_typed,
                     [
                         ("getCachedMapInfo", None),
                         ("getMapInfo_V2", {"mid": simmaps.SIM_MID, "type": "0"}),
@@ -112,7 +112,7 @@ class T90MapServiceTests(unittest.TestCase):
                 self.assertEqual(first["mid"], second["mid"])
                 self.assertEqual(second["source"], "memory")
                 # getCachedMapInfo is re-read to check the revision; geometry is not.
-                rcps = [rcp for rcp, _ in link.sent_map]
+                rcps = [rcp for rcp, _ in link.sent_typed]
                 self.assertEqual(rcps.count("getCachedMapInfo"), 2)
                 self.assertEqual(rcps.count("getMapInfo_V2"), 1)
                 self.assertEqual(rcps.count("getMapSet_V2"), 1)
@@ -126,7 +126,7 @@ class T90MapServiceTests(unittest.TestCase):
                 service, fresh_link = _t90_service(directory)
                 scene = await service.ensure()
                 self.assertEqual(scene["source"], "disk")
-                rcps = [rcp for rcp, _ in fresh_link.sent_map]
+                rcps = [rcp for rcp, _ in fresh_link.sent_typed]
                 self.assertNotIn("getMapInfo_V2", rcps)
                 self.assertNotIn("getMapSet_V2", rcps)
 
@@ -137,13 +137,13 @@ class T90MapServiceTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 service, link = _t90_service(directory)
                 await service.ensure()
-                link.map_responses["getCachedMapInfo"] = _cached(
+                link.typed_responses["getCachedMapInfo"] = _cached(
                     mts=simmaps.SIM_MTS + 1
                 )
                 scene = await service.ensure()
                 self.assertEqual(scene["source"], "live")
                 self.assertEqual(scene["revision"]["mts"], simmaps.SIM_MTS + 1)
-                rcps = [rcp for rcp, _ in link.sent_map]
+                rcps = [rcp for rcp, _ in link.sent_typed]
                 self.assertEqual(rcps.count("getMapInfo_V2"), 2)
 
         asyncio.run(run())
@@ -155,7 +155,7 @@ class T90MapServiceTests(unittest.TestCase):
                 await service.ensure()
                 scene = await service.ensure(refresh=True)
                 self.assertEqual(scene["source"], "live")
-                rcps = [rcp for rcp, _ in link.sent_map]
+                rcps = [rcp for rcp, _ in link.sent_typed]
                 self.assertEqual(rcps.count("getMapInfo_V2"), 2)
 
         asyncio.run(run())
@@ -177,7 +177,7 @@ class T90MapServiceTests(unittest.TestCase):
         async def run() -> None:
             with tempfile.TemporaryDirectory() as directory:
                 service, link = _t90_service(directory)
-                link.map_responses["getCachedMapInfo"] = {
+                link.typed_responses["getCachedMapInfo"] = {
                     "body": {"code": 20003, "msg": "rcp not support"}
                 }
                 with self.assertRaises(MapServiceError) as context:
@@ -198,7 +198,7 @@ class T90MapServiceTests(unittest.TestCase):
                 scene = await fresh.ensure()
                 self.assertEqual(scene["source"], "live")
                 self.assertIn(
-                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_map]
+                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_typed]
                 )
 
         asyncio.run(run())
@@ -218,7 +218,7 @@ class T90MapServiceTests(unittest.TestCase):
                 scene = await fresh.ensure()
                 self.assertEqual(scene["source"], "live")
                 self.assertIn(
-                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_map]
+                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_typed]
                 )
 
         asyncio.run(run())
@@ -235,7 +235,7 @@ class T90MapServiceTests(unittest.TestCase):
                 scene = await fresh.ensure()
                 self.assertEqual(scene["source"], "live")
                 self.assertIn(
-                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_map]
+                    "getMapInfo_V2", [rcp for rcp, _ in link.sent_typed]
                 )
 
         asyncio.run(run())

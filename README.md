@@ -48,11 +48,14 @@ labels and whether they were measured on hardware.
 | **Vacuum only / mop only / both** | `setWorkMode` |
 | **Start a full clean** | `clean_V2` with `content.type = auto` |
 | **See what it is doing** | view-only **Current activity** panel: robot + base-station state, live clean stats, timers and recent transitions. It sends nothing and adds no endpoint — the library's T90 profile already fetches `getWorkState`/`getStats`/`getError` and receives the `onWorkState`/`onStats` pushes |
+| **See the mission & schedules** | view-only **Current mission** panel (plan, ordered room chips, progress, cleaned-path overlay, area/time curve, session timeline) and **Schedules & plans** panel with computed next runs, plus a read-only `GET /api/trace`. It sends no command; the new reads are `getSched_V2` `{"type":1}`, `getQuickCommand` `{"type":"1"}`, `getTimeZone`, raw `getWorkState`/`getStats` and paginated `getMapTrace` |
 | **Anything else** | a raw RCP box — any command the app can send, you can send |
 
 Measured on a T90 PRO OMNI, and used by the UI:
 
-- one `forward` command drives for ~5 s, covers **974 mm**, then stops by itself;
+- one `forward` command drives for ~5-15 s, covers **974 mm** in the first measurement
+  and **~1.55 m** on a later run on the same floor (a pulse from the dock spends ~4 s
+  undocking first), then stops by itself; the gateway measures `state.motion.distance_mm`
 - one `backward` command covers **412 mm** in the same time — slower gear;
 - a bare `turnLeft` / `turnRight` runs ~4.2 s and covers **≈200°** — far too coarse to aim with;
 - so a turn is **interrupted**: send the turn, wait `angle ÷ 51.4°/s`, send `stop`. Three
@@ -78,14 +81,22 @@ that matters:
   read-only tab and when the robot is already at the station;
 - **closing the tab cancels a running pulse sequence** and sends `stop`;
 - **`stop` is never throttled**;
-- **watchdog** stops anything that is continuously moving if input goes quiet;
+- **watchdog** stops motion that is still marked as manually driving when input goes quiet
+  and no bounded sequence owns it — a pulse train or a held turn ends with its own stop, so a
+  long turn is not mistaken for a dead client;
 - **startup is read-only** — connecting sends only the state/map queries the panel needs
   (`getWorkState`, `getStats`, `getError`, `getChargeState`, `getBattery`, `getPos`, map
   reads). No motion command is sent when the gateway starts;
 - **crashed process ≠ moving robot, but an idle robot is not nudged** — shutdown sends
   `move stop` only if a manual pulse/turn is still running. The T90 accepts a `move` RCP even
   while docked, so the old unconditional stop on shutdown made a gateway restart look like "the
-  robot drove forward by itself"; an idle or docked robot now receives no command at shutdown.
+  robot drove forward by itself"; an idle or docked robot now receives no command at shutdown;
+- **motion is tracked to the pose, not to the ack** — after a manual move/turn or a return the
+  hub reads the live pose/work state (typed reads, so the replies become normal events) until
+  the robot is physically quiet, and publishes `state.motion`. The T90 pushes nothing after a
+  manual pulse, so without this the cached pose and `at_station` stayed at their pre-move
+  values; a pulse that only starts ~4 s after the ack (it is undocking) is no longer mistaken
+  for "did not move", and a `charge` the robot silently ignored is re-sent once.
 
 ---
 
@@ -103,6 +114,10 @@ cloud broker, so the robot and this machine can be anywhere.
 That list is for the Ecovacs brand. The gateway itself boots without credentials (the UI is
 usable with `--simulate` and no account); a different brand supplies its own settings and
 link implementation behind the same API.
+
+To drive it from an AI client you also need one that speaks MCP (Claude Desktop, Claude Code,
+Cursor, …). No extra gateway setup: the `mcp` SDK is in `requirements.txt`, `./start.sh`
+installs it, and the bridge is a client of the gateway you already run.
 
 ---
 
@@ -237,6 +252,68 @@ the T90 answers `getStationState` (`state`, `content.type`, `content.motionState
 station's emptying/washing/drying phases during a real clean. The simulator model below is what
 the tests cover.
 
+### Current mission and scheduled tasks (M6)
+
+A view-only **Current mission** panel between Current activity and the map, and a **Schedules &
+plans** panel after the map. Both work in a read-only tab and send no robot command: the only
+new request is a read-only `GET /api/trace`.
+
+- **Current mission** — the plan the robot is executing (or the last completed run), its
+  ordered room chips as `done` / `current` / `pending`, a progress bar and `n/m rooms · area ·
+  minutes`, the room the robot is in now, a session timeline (started → paused → resumed →
+  docked/washing → finished), a small area/time curve, and a **cleaned-path overlay** drawn on
+  the map (pen-up breaks preserved, ≤600-point downsample). The source badge says whether the
+  plan was attributed from a schedule (`Scheduled · Mon-Fri 09:30`), matched from the executed
+  room order (`Matched saved plan`), an app-started run, or not reported.
+- **Schedules & plans** — the robot's scheduled tasks sorted by next run (time, weekdays,
+  plan, enabled/paused, relative "next in …"), the soonest enabled run, and the saved plans with
+  their ordered room names. A disabled schedule is shown greyed as `paused`.
+- **Cleaned path** — the toggle fetches `GET /api/trace`; points are millimetres in the map
+  frame and `connected: 0` is a pen-up break. The endpoint is served from a hub cache;
+  `?refresh=1` forces one read-only re-read.
+
+**Where the data comes from (all read-only `get*`):** `getSched_V2 {"type":1}` (repeat bitmap
+is Sunday-first; `content.jsonStr` carries the plan `qcid` and name; `hour`/`minute` are in the
+robot timezone from `getTimeZone.data.code`), `getQuickCommand {"type":"1"}` (ordered room
+entries; field 1 is the room id; other fields are opaque and preserved raw), raw `getWorkState`
+(`robotState.trigger` = `"schedule"` / `"app"`), raw `getStats` (`start`/`cid`/`area`/`time` —
+also the mission session identity), and paginated `getMapTrace` (`totalCount` authoritative;
+raw int16 coordinates are 10 mm units, multiplied to millimetres; the payload is LZMA on this
+firmware — the decoder handles LZMA and zstd; the trace outlives the run).
+
+**How attribution works.** A scheduled run is attributed **exactly**: `trigger:"schedule"` and
+`stats.start` inside a `[-2 min, +10 min]` window around a schedule's local occurrence ⇒ that
+schedule and the plan referenced in its `content.jsonStr`. An app-started run has **no
+robot-reported plan** on this firmware, so the executed room order from the trace is matched as
+a **prefix** of a saved plan — only when exactly one plan matches (two observed plans share the
+same order, and the trace alone cannot distinguish them); otherwise the executed order is shown
+without a plan. The trace is corroboration, not a strict validator: the measured run followed
+its 8-room plan in order and then re-cleaned one room afterwards, which is why only the prefix
+is trusted.
+
+**Restart while docked.** If the gateway connects after the run ended, `getStats`/`getMapTrace`
+still describe the finished run; the mission panel adopts it as a **last-run summary**
+(`active: false`) with the same exact attribution, so a restart does not show an empty panel.
+
+The simulator models all of it deterministically (3-room map, 2 plans, 2 schedules, a growing
+trace with real base64+zstd frames, `ECOVACS_SIM_MISSION_SOURCE=schedule` to exercise exact
+attribution), so the panels are demonstrable without an account and nothing moves. The protocol
+evidence is in [`docs/findings.md`](docs/findings.md) E14–E15 and
+[`docs/protocol.md`](docs/protocol.md); the trace format correction is in
+[`docs/map-format.md`](docs/map-format.md) §5; the full plan/results/open questions are in
+[`docs/mission-view-plan.md`](docs/mission-view-plan.md).
+
+The final tree was verified read-only on the real T90 (gateway restarted while the robot sat
+docked; no command sent, command log empty): 3 plans (2, 8 and 8 rooms), 3 schedules (2 enabled,
+1 disabled one-off) and the robot timezone `Europe/Berlin` were readable with computed next
+runs; `GET /api/trace` returned `200` with the real 4,549-point path (`clean_id 474902523`,
+millimetre triples, first point `[-480, 190, 0]`); and `state.mission` adopted the finished
+scheduled run with exact attribution (`sid 5729`, plan qcid `5092`, `scheduled` trigger),
+8/8 rooms done, `executed_rooms [5,7,11,6,8,4,2,10]`, stats 47 m² / 4,380 s and trace total
+4,549. The live UI screenshot (gitignored) is `.tmp/m6-live-ui.png`. The 590-test unit suite,
+the 112-check smoke suite and the 84-check headless-browser suite all pass (see
+[Tests](#tests)).
+
 ### The map
 
 The map panel draws the floorplan as soon as the gateway connects. It is **vector data in
@@ -312,14 +389,14 @@ selection, and an ordinary map click can only do one thing.
 `state.station` and the marker follows it live. **Return to station** in the map header sends
 `charge {"act":"go"}`. It is disabled in read-only tabs and once the robot is within 75 mm of
 the station, and it clears any pending click-to-go target or room selection before sending.
-The command is the one listed by `deebot-client`'s T90 profile; this repository verified it
-against the simulator, not by driving the real robot.
+The command is the one listed by `deebot-client`'s T90 profile; it was exercised on the real
+robot during the motion-tracking work (see [`docs/findings.md`](docs/findings.md), E13).
 
 ### The pad
 
 | Control | Sends | Keyboard |
 |---|---|---|
-| ▲ | `move forward` (≈0.97 m) | `W` |
+| ▲ | `move forward` (≈1.0–1.6 m measured on a T90; `state.motion` reports the real distance) | `W` |
 | ▼ | `move backward` (≈0.41 m) | `S` |
 | ◀ ▶ | turn by the selected angle (15/30/45/90/180°) = `turnLeft`/`turnRight` then a timed `stop` | `A` / `D` |
 | ■ | `move stop` | `space` |
@@ -354,6 +431,51 @@ goes out on the wire. Useful for reading state without a UI (`getPos`, `getCharg
 Battery, robot state, work mode, position (`x`, `y`, heading `a`), last step, rooms, and a
 live command log with the reply code and round-trip time. A command that fails shows its code
 and message instead of silently doing nothing.
+
+---
+
+## Control it from an AI agent (MCP)
+
+The gateway can also be driven from an AI client through **MCP** (Model Context Protocol): a
+small MCP server in `server/mcp_server/` exposes 14 tools that read the robot and command it,
+with the same safety rules and the same single robot session. It is a client of the gateway's
+HTTP API, not a second driver, so there is nothing new to start: run the gateway as usual, then
+point an AI client (Claude Desktop, Claude Code, Cursor, …) at `python -m server.mcp_server`.
+
+```bash
+./start.sh                                            # or ./start.sh --simulate
+.venv/bin/python -m server.mcp_server --check         # gateway reachable? read-only
+.venv/bin/python -m server.mcp_server --print-config  # paste-ready client JSON
+```
+
+Add the printed block to the client's MCP config (Claude Desktop: *Settings → Developer → Edit
+Config*), or for Claude Code:
+
+```bash
+claude mcp add ecovacs-robot -- /abs/path/.venv/bin/python /abs/path/tools/mcp_server.py
+```
+
+The tools are `robot_status` / `robot_map` (read-only), `robot_connect`, `robot_move` /
+`robot_turn` / `robot_stop`, `robot_goto`, `robot_clean_rooms`, `robot_set_work_mode`,
+`robot_start_clean`, `robot_return_to_station`, `robot_raw`, and `robot_settle` /
+`robot_wait_for_idle`. Arguments have defaults where it makes sense, so most tools work as a
+bare call; the ones that address something (a goto coordinate, room ids, an RCP name) say so.
+Motion and cleaning commands are capability-gated before anything is sent; `robot_stop` is the
+escape hatch and always sends; `ROBOT_MCP_DRY_RUN=1` makes every command return exactly what it
+*would* send, with no command reaching the robot.
+
+The bridge cannot replace the gateway and does not take the UI's drive lease: with the agent
+and a browser tab both controlling the robot, the last command wins — `robot_stop` is the
+panic path. Startup, connecting and the read tools send no motion command.
+
+**Verified against the simulator first and, later, the real robot.** The bridge was built on
+`SimulatedLink` (fake robot); it has since been exercised end-to-end against the DEEBOT T90
+PRO OMNI through the gateway's physical-motion tracker — status, a measured move, a turn and
+a return to the dock (see [`docs/mcp.md#verification`](docs/mcp.md#verification)). The robot
+was commanded only for that recorded session and returned to its dock. The full guide — client
+configs, the tool reference with side effects and return shapes, the configuration variables,
+the safety model (including what is *not* protected), troubleshooting and the verification
+record — is in [`docs/mcp.md`](docs/mcp.md).
 
 ---
 
@@ -401,7 +523,10 @@ owners will actually use.
 | `login rejected by Ecovacs` | wrong e-mail/password, or `ECOVACS_COUNTRY` ≠ the account's registration country. |
 | `connection refused` at `127.0.0.1:8766` | nothing is running. Start it with `./start.sh` and leave the terminal open. |
 | `something is already listening on …` | a gateway is already up (that is the one serving). Stop it or pass `--port`. |
-| Robot does not move, reply code `0` | it may be docked, or that command has no effect from its current state. |
+| Robot does not move, reply code `0` | it may be docked, or that command has no effect from its current state. After a manual pulse the T90 pushes no pose; the hub's `state.motion` tracker reads the live pose instead, so check `motion`/`position` in `/api/state` rather than the ack. A pulse from the dock can take ~4 s to visibly start (undocking). |
+| Command accepted but the robot does not move, and `state.log` shows `code: null` | the command never reached the robot: deebot-client's HTTP relay can reset the connection. It used to look like a success with no firmware code; the link now raises and the hub shows `command failed: …` in `state.error` (and `robot_move` reports `moved: 0` with the error). Retry deliberately — the bridge never re-sends a move by itself. |
+| Cached pose / `at_station` stuck at the pre-move value | the old gateway only listened to pushes. With the motion tracker a manual move/turn/return refreshes the pose until the robot is quiet, and rewrites `docked`/`idle` from it; restart the gateway after pulling. |
+| `return_to_station` accepted (`charge`/`go`, code `0`) but the robot stays put | the T90 sometimes takes the RCP and ignores it. The tracker re-sends it once if no movement is seen within 12 s **and** the live pose is readable **and** no other command has been issued since (a panic stop always wins); if it still does not start, send the return again (or use the vendor app) and watch `state.motion`. |
 | Reply code `20003 rcp not support` | this firmware does not implement that command at all. |
 | Reply code `20004 get act fail` | missing fields for the requested `act` — the app usually sends more. |
 | Reply code `20011 format error` on a move | wrong payload shape — turns require the `a` field (the UI adds it). |
@@ -414,13 +539,18 @@ owners will actually use.
 ## How it works
 
 ```text
-browser (web/)
-   │  HTTP + WebSocket: /api/state, /api/map, /ws
-   ▼
+browser (web/)                 AI agent host (Claude Desktop / Code / …)
+   │  HTTP + WebSocket            │  MCP stdio (or streamable HTTP)
+   │  /api/state, /api/map,       ▼
+   │  /api/trace, /ws   python -m server.mcp_server   (a client of the HTTP seam)
+   │                              │  the same routes + POST /api/charge
+   ▼                              ▼
 server/main.py             FastAPI seam: routes, drive lease, WS dispatch
    ▼
 server/hub.py              RobotHub: single writer, watchdog, pulse/turn orchestration,
-   ▼                       capability validation, command log, state cache, activity model
+   ▼                       capability validation, command log, state cache, activity model,
+   ▼                       read-only automation/mission pollers
+server/mission.py          pure current-mission + schedule next-run model
 server/robot/              brand-neutral contracts (RobotDriver, events, capabilities, …)
    ▲
    │  implements the contracts
@@ -436,6 +566,21 @@ and the simulated robot runs the same `EcovacsDriver` with `SimulatedLink` injec
 `--simulate` exercises the production translation path, not a shadow one. A robot with no
 floorplan or no station simply declares that in its capability object.
 
+The MCP bridge is outside that rectangle: it holds no robot session and translates MCP tool
+calls into HTTP calls on the same seam the browser uses.
+
+**Motion is pull, not push, after a manual command.** The measured T90 acknowledges a `move`
+in ~100 ms and then drives for up to ~15 s (a pulse from the dock first spends ~4 s undocking)
+without publishing a single pose/state event. `RobotHub` therefore tracks a manual move, a
+turn and a return by calling `RobotDriver.refresh_state()` — typed `getPos` + `getWorkState`
+reads whose replies are published as the normal canonical events — until the pose has been
+quiet for 2.5 s (a measured hop can pause for ~2 s). It exposes `state.motion {active, kind, elapsed_s, quiet_s, distance_mm,
+heading_change_deg, …}` while tracking, and only then rewrites the coarse `docked`/`idle` state
+from the live pose. A return the robot ignored (accepted with code `0`, then no movement) is
+re-sent once and reported as `settled: false` if even that does not start it. MCP's
+`robot_move`, `robot_turn`, `robot_settle` and `robot_wait_for_idle` wait on that tracker, so
+"settled" now means physically settled.
+
 The Ecovacs protocol, in one paragraph: log in over REST (`gl-<country>-api.ecovacs.com`, md5 +
 RSA signed) to get a token, open MQTT over TLS to `mq-<continent>.ecouser.net:443` with
 `{user_id}@ecouser/{client_id}` as the client id, subscribe to `iot/atr/…` and `iot/p2p/…`,
@@ -444,15 +589,21 @@ Replies carry a firmware version and a `code`: `0` ok, `20003` not supported, `2
 `20011` unknown type. Full command reference: [`docs/protocol.md`](docs/protocol.md).
 
 **The HTTP/WebSocket API is deliberately a seam.** `GET /api/state`, `GET /api/brands`,
-`GET /api/map`, `POST /api/connect`, `/api/stop`, `/api/drive/{act}`, `/api/turn`, `/api/goto`,
-`/api/rooms`, `/api/mode`, `/api/clean`, `/api/raw`, plus `WS /ws`. `GET /api/state` carries
+`GET /api/map`, `GET /api/trace` (read-only cleaned path, M6), `POST /api/connect`,
+`/api/stop`, `/api/drive/{act}`, `/api/turn`, `/api/goto`,
+`/api/rooms`, `/api/mode`, `/api/clean`, `/api/charge`, `/api/raw`, plus `WS /ws`. The MCP
+bridge is a second consumer of that seam and needed only one new route (`/api/charge`) to
+cover the same control set as the UI. `GET /api/state` carries
 `device.brand`/`device.model`, the resolved `device.profile`/`profile_label`/`protocol`/
 `profile_verified`/`profile_supported`, and a `capabilities` object (drive acts, turn style,
 clean types, station/map/raw support); the browser disables controls from the capabilities and
-shows the profile status, never from a brand name. `GET /api/brands` is connection-free: it
-lists every registered brand and its model catalogue (`id`, `label`, `protocol`, `verified`,
-`note`, matching rules, declared capabilities). Swapping the Python gateway for a Java or
-TypeScript one later should not require touching the UI.
+shows the profile status, never from a brand name. Since M6 it also carries `automation`
+(plans/schedules/timezone/next runs) and `mission` (current or last run, attribution, per-room
+progress, stats curve, trace summary), fed by two capped read-only poll loops; the cleaned path
+itself is served separately by `GET /api/trace` so the state frames stay small. `GET /api/brands`
+is connection-free: it lists every registered brand and its model catalogue (`id`, `label`,
+`protocol`, `verified`, `note`, matching rules, declared capabilities). Swapping the Python
+gateway for a Java or TypeScript one later should not require touching the UI.
 
 **A brand is a family of robots.** Adding a brand means implementing `RobotDriver` +
 `BrandPlugin` (including `known_models()`) and registering the plugin — no edits to the hub,
@@ -486,10 +637,21 @@ joystick's command builder out of the APK — not for shipping a modded app.
 .venv/bin/python -m unittest discover -s tests -p "test_*.py"   # unit suite
 ./start.sh --simulate --port 8790 &                              # then:
 .venv/bin/python tests/smoke_test.py http://127.0.0.1:8790       # end-to-end suite
+.venv/bin/python tests/mcp_smoke_test.py http://127.0.0.1:8790   # end-to-end MCP suite
 ```
 
+Start a fresh `--simulate` gateway for each end-to-end suite (or restart between them): each
+expects the fake robot's initial pose and leaves it docked when it finishes.
+
+On the final tree (2026-11-03): **590 unit tests pass**, the simulator smoke suite passes
+**112/112 checks**, the M6 headless-Chrome suite passes **84/84 checks**, and the Node viewport
+tests pass **11/11**. The same suites are the verification record for the M6 milestone below.
+
 The smoke test refuses to run unless the server reports `simulated: true` (a read-only GET
-first, before any command is sent), so it cannot command the real robot by accident.
+first, before any command is sent), so it cannot command the real robot by accident. The MCP
+smoke test does the same, then launches the real stdio MCP server with the SDK client and
+exercises every tool against the simulator, including a second dry-run server that must send
+no command (while `robot_stop` still reaches the gateway).
 
 Unit tests cover the credential-file guarantees, the `login2`/risk-verify state machine, the
 map-payload decoder, the generic map loader/disk cache (a fake `MapProvider` and synthetic zstd
@@ -504,10 +666,26 @@ and strings; the manual-driving overlay and exactly which transitions history re
 order and the 12-entry cap; `since` restarts; stats/error/availability; reset), the gateway
 lifecycle over an injected fake driver (startup sends only read-only commands; an idle shutdown
 sends no `move` — a running manual sequence still gets `stop`), the hub command and safety rules
-over that fake driver (pulses, hold turns, watchdog, panic stop, capability validation), the
+over that fake driver (pulses, hold turns, watchdog, panic stop, capability validation, the
+live motion tracker: pose polling, settle, docked/idle reconciliation, return re-send), the
+Ecovacs driver's typed live read (`getPos`/`getWorkState` through `RobotLink.send_typed`)), the
 HTTP 400/502 mapping for unsupported commands and link failures, the Ecovacs per-generation
 model profiles and canonical event adapter (through a recording `RobotLink`) and the browser
-viewport transform.
+viewport transform. The M6 additions cover the Ecovacs automation parsers (`getSched_V2`
+weekday bitmap, `content.jsonStr` plan reference, plan content order/count/raw params, trace
+pages/breaks/units, the run trigger and the raw `getStats` run identity), the pure mission
+model (exact schedule window, inferred-prefix attribution with its ambiguity rule, dwell-filtered
+executed rooms, point-in-polygon incl. boundary/degenerate cases, sample cap/reset, last-run
+adoption, schedule next-run arithmetic incl. Sunday/disabled/one-off/DST), capability gating
+for a profile without automation, the trace endpoint's cache/refresh/status semantics, hub
+integration (failed reads surfaced not raised, loops cancelled on close), a wire-level test
+proving every startup/monitor RCP is a `get*`, and a direct wire test of the trace/`getStats`
+reads.
+The MCP bridge has its own hermetic tests (`tests/test_mcp_server.py`): a fake gateway client
+and a fake HTTP gateway pin the tool payloads, argument validation and clamping, dry-run,
+capability gating before the HTTP call, `robot_stop` always reaching the gateway, quiet
+startup/tool listing, 400/502 detail mapping, the new `POST /api/charge` route, and an
+in-process MCP client round trip for the 14 tools and their schemas.
 The transform tests run the same `web/viewport.js` the UI loads, through
 Node (`node --test tests/viewport.test.js`, also invoked by `tests/test_viewport.py`; skipped
 without Node 18+), and check the forward/inverse pair for map angles 0/90/180/270 plus
@@ -525,7 +703,10 @@ connected/simulated flags. It also pins the model-family contract: `GET /api/bra
 Ecovacs catalogue (T90 measured, legacy UNVERIFIED), `device.brand`, `device.profile`,
 `device.profile_verified`, `device.profile_supported`, the capability object and `limits` are
 present in `/api/state`, and the simulated T90 declares every drive act, every clean type, a
-map, a station and raw commands.
+map, a station and raw commands. Since M6 it also covers the automation snapshot (2 plans,
+2 schedules, `next_run`), the `/api/trace` shape and cache, a simulated room clean evolving the
+mission (plan attribution, progress, growing trace points), the last-run summary after the
+stop, and the read-only command log staying clean.
 
 There is also a headless-Chrome check of the *rendered* panel (needs Google Chrome):
 `.tmp/m5_activity_check.py <url>`. It asserts the panel sits between the banner and the map, the
@@ -535,12 +716,34 @@ timers match `for Ns` and tick, the history rows carry `HH:MM:SS` timestamps (in
 `Drying mop` on charge and back to `Idle`, a second read-only tab renders the same panel, and
 closing the socket shows `offline` with both cards switched to `Offline`, their timers hidden
 and the history still visible. Screenshots are written to `.tmp/m5-activity-*.png`. The harness
-and its screenshots live in `.tmp/` and are gitignored.
+and its screenshots live in `.tmp/` and are gitignored. **This M5 harness is stale, not
+failing:** M6 inserts the mission panel between the activity panel and the map and adds a third
+simulator room, so its panel-order/room-count assertions no longer apply; the M6 harness below
+supersedes it.
+
+The M6 headless-Chrome check is `.tmp/m6_browser_check.py <url>` (fresh `--simulate` server):
+it asserts the panel order banner → activity → mission → map → schedules → controls and every
+pinned id, the schedules/plans rows (enabled/disabled, next-run text), a UI-driven room clean
+with done/current/pending chips, a progress bar that advances, a drawn cleaned-path overlay
+(pixels change; pen-up breaks and ≤600-point downsample), the session timeline, the summary
+after the run, a read-only tab that renders identically and sends nothing, graceful degradation
+with missing keys, and no console errors — **84/84 checks**, screenshots
+`.tmp/m6-mission-active.png`, `.tmp/m6-mission-trace.png`, `.tmp/m6-mission-summary.png`,
+`.tmp/m6-schedules.png`. The harness and screenshots are gitignored.
 
 ---
 
 ## Roadmap
 
+- **done** — MCP server (`python -m server.mcp_server`): 14 MCP tools over stdio, with an
+  optional streamable-HTTP transport, covering status/map, connect, move/turn/stop, point
+  clean, room clean, work mode, full clean, return to station, raw RCP and settle/idle waits.
+  It is a client of the gateway's HTTP seam, not a second robot driver; the one new route it
+  needed was `POST /api/charge`. Safety: no motion on start/list/connect, capability gating
+  before the HTTP call, dry-run for every command, `robot_stop` always sent. **Verified
+  against the simulator first and later on the real T90** (status, a measured move, a turn and
+  a return to the dock; recorded in [`docs/mcp.md#verification`](docs/mcp.md#verification)).
+  Guide: [`docs/mcp.md`](docs/mcp.md).
 - **done** — brand/model-pluggable architecture: the core depends on the interfaces in
   `server/robot/` (`RobotDriver`, `EventSource`, `MapProvider`, `RobotLink`, `BrandPlugin`);
   all Ecovacs code is in `server/brands/ecovacs/`. A brand is a *family*: its model catalogue
@@ -564,6 +767,15 @@ and its screenshots live in `.tmp/` and are gitignored.
   model and a headless-browser check. The read-only queries were verified on the real robot;
   the push messages and the station's busy phases during a real clean are still open. The plan
   and open questions are in [`docs/activity-view-plan.md`](docs/activity-view-plan.md).
+- **done** — current mission & scheduled tasks (M6): view-only plan/room progress, cleaned-path
+  map overlay, stats curve, session timeline and schedules/plans panel with computed next runs.
+  Read-only `getSched_V2`/`getQuickCommand`/`getTimeZone`/`getWorkState`/`getStats`/`getMapTrace`
+  reads, a pure attribution model (exact schedule content + start window; inferred prefix match
+  for app runs, which stays ambiguous when plans share an order), last-run adoption after a
+  restart while docked, a deterministic simulator and headless-browser checks. Protocol
+  evidence: [`docs/findings.md`](docs/findings.md) E14–E15; trace format:
+  [`docs/map-format.md`](docs/map-format.md) §5; plan/results/open questions:
+  [`docs/mission-view-plan.md`](docs/mission-view-plan.md).
 - **done** — map view M4 (room taps): Point/Room mode, multi-room tap selection with a
   per-room count and the robot's actual work mode, dry-run/read-only, and an observable
   simulator. M1–M4 results are in [`docs/map-view-plan.md`](docs/map-view-plan.md); the
@@ -604,27 +816,39 @@ server/robot/         brand-neutral contracts: identity, capabilities, canonical
                       ModelCatalog) and describe_brands()
 server/config.py      gateway-wide Settings (ROBOT_* names, legacy ECOVACS_* fallbacks)
 server/hub.py         the brain: single writer, pulse/turn queue, watchdog, capability
-                      validation, command log, state cache, activity integration
+                      validation, command log, state cache, activity integration,
+                      read-only automation/mission pollers
 server/activity.py    pure "what is it doing?" model: state names, manual overlay, history
+server/mission.py     pure "what is it supposed to be doing?" model: session identity,
+                      exact/inferred plan attribution, dwell-filtered room progress,
+                      stats curve, schedule next-run arithmetic
 server/main.py        FastAPI HTTP + WebSocket seam; registers the built-in brands once;
-                      GET /api/brands exposes the model catalogues
+                      GET /api/brands exposes the model catalogues, GET /api/trace the
+                      cleaned path
 server/env.py         tiny `.env` reader for local credentials (no dependencies)
+server/mcp_server/    MCP bridge: stdio (and optional streamable HTTP) MCP server; an HTTP
+                      client of the seam with 14 tools, no robot session of its own
 server/map_service.py generic map cache/scene service (consumes a brand MapProvider)
 server/brands/ecovacs/ the Ecovacs brand family: EcovacsDriver, CloudLink/SimulatedLink,
                       EventBus adapter, T90MapProvider, models.py catalogue (EcovacsModel,
                       T90 measured / legacy UNVERIFIED, per-generation protocols), auth +
                       map decoder + simulator map
 web/                  dependency-free UI: capability-driven pad, map canvas, point/room modes,
-                      spot cleaning, raw RCP, current activity
+                      spot cleaning, raw RCP, current activity, current mission,
+                      schedules & plans, cleaned-path overlay
 web/viewport.js       forward/inverse map viewport transform (also unit-tested under Node)
 tools/login.py        one-time interactive login
 tools/probe.py        protocol probe: devices, dump, mapdump, step, move, goto, rooms, raw, stop
+tools/mcp_server.py   launcher for `python -m server.mcp_server` used by AI-client configs
 tests/                unit tests + end-to-end suite (tests/support.py: brand-neutral fakes)
 docs/architecture.md  layers, interfaces, flows, canonical vocabulary, SOLID mapping
+docs/mcp.md           MCP guide: AI-client setup, the 14 tools, safety model, verification
 docs/adding-a-brand.md brand-family guide: catalogue, protocol patterns, next-generation walkthrough
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
 docs/findings.md      measurements on real hardware, and how to take more
 docs/map-format.md    measured V2 map payload schema + the two map answers (M1)
 docs/map-view-plan.md milestones: M1 data, M2 map view, M3 click-to-go, M4 room taps
 docs/activity-view-plan.md  current-activity view (M5): contract, simulator, open questions
+docs/mission-view-plan.md   current mission & scheduled tasks (M6): contract, attribution,
+                      simulator, verification results, open questions
 ```

@@ -6,6 +6,7 @@ registry built; adding a brand changes nothing here. Keep the surface small and 
     GET  /api/state           current cached state + command log + capabilities
     GET  /api/brands          registered brands and their model catalogues (no connection)
     GET  /api/map             decoded floorplan scene (cached; ?refresh=1 re-fetches)
+    GET  /api/trace           cached clean trace (read-only; ?refresh=1 re-reads)
     POST /api/connect         log in and open the MQTT session
     POST /api/disconnect      close it
     POST /api/stop            panic stop (always allowed, never throttled)
@@ -15,6 +16,7 @@ registry built; adding a brand changes nothing here. Keep the surface small and 
     POST /api/rooms           {"rooms": [3, 7], "count": 1}
     POST /api/mode            {"mode": "vacuum" | "mop" | "vacuumAndMop"}
     POST /api/clean           start an automatic clean
+    POST /api/charge          return to the charging station (the WS `charge` message as HTTP)
     POST /api/raw             {"rcp": "getPos", "body": ["deebotPos"]}
     WS   /ws                  bidirectional: commands in, state out
 
@@ -159,6 +161,28 @@ async def api_brands() -> JSONResponse:
     return JSONResponse({"brands": describe_brands()})
 
 
+@app.get("/api/trace")
+async def api_trace(refresh: bool = False) -> JSONResponse:
+    """The last decoded clean trace, served from the hub cache (read-only, GET only).
+
+    `refresh=1` forces one full `read_mission()` trace read; the default answer never touches
+    the robot. Disconnected -> 503, profile without the trace capability -> 409, both with
+    empty `points` and an `error` string. A failed refresh keeps the cached points.
+    """
+    if holder.hub is None:
+        payload = {
+            "clean_id": None,
+            "mid": None,
+            "total": 0,
+            "points": [],
+            "updated": None,
+            "error": "robot is not connected",
+        }
+        return JSONResponse(payload, status_code=503)
+    payload, status_code = await holder.hub.trace_payload(refresh=refresh)
+    return JSONResponse(payload, status_code=status_code)
+
+
 @app.get("/api/map")
 async def api_map(refresh: bool = False) -> JSONResponse:
     """The decoded floorplan, cached by map revision. Read-only and driver-independent."""
@@ -267,6 +291,25 @@ async def api_clean() -> dict[str, Any]:
     hub = await holder.get()
     try:
         await hub.start_clean()
+    except (ValueError, UnsupportedCommand) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RobotCommandError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/charge")
+async def api_charge() -> dict[str, Any]:
+    """Return to the charging station.
+
+    The browser sends this as the WS message `{"type": "charge"}`; scripts (and the MCP
+    bridge in `server/mcp_server/`) need the same command over HTTP. Routing through
+    `hub.return_to_station()` keeps the capability check and the motion interruption the UI
+    relies on, so a pending manual pulse cannot race the return.
+    """
+    hub = await holder.get()
+    try:
+        await hub.return_to_station()
     except (ValueError, UnsupportedCommand) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RobotCommandError as exc:

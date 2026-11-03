@@ -4,13 +4,15 @@ Two regressions are pinned here, because a robot that moves when the gateway sta
 is the failure mode the owner actually hit:
 
 * **startup is read-only** - connecting runs only the state/map queries the gateway needs
-  (here: the map provider reads); no move/charge/clean/set_work_mode command reaches the
-  driver;
+  plus, since M6, the read-only automation/mission reads (`getSched_V2`, `getQuickCommand`,
+  `getTimeZone`, `getWorkState`, `getMapTrace`); no move/charge/clean/set_work_mode command
+  reaches the driver;
 * **shutdown is silent unless something is driving** - a stop is sent only when a manual
   pulse/turn sequence is still active; an idle or docked robot receives no command.
 
-Both use the brand-neutral FakeDriver from tests/support.py, so no robot, account or network
-is involved.
+Most tests use the brand-neutral FakeDriver from tests/support.py; the wire-level test at the
+end drives the real `EcovacsDriver` over a recording `FakeRobotLink` to prove every new RCP is
+a `get*` read. No robot, account or network is involved.
 """
 
 from __future__ import annotations
@@ -24,9 +26,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from server.brands.ecovacs import simmaps  # noqa: E402
+from server.brands.ecovacs.config import EcovacsSettings  # noqa: E402
+from server.brands.ecovacs.driver import EcovacsDriver  # noqa: E402
 from server.config import Settings  # noqa: E402
 from server.hub import RobotHub  # noqa: E402
-from support import FakeDriver, FakeMapProvider  # noqa: E402
+from support import FakeDriver, FakeMapProvider, FakeRobotLink, wait_until  # noqa: E402
 
 
 class LifecycleTests(unittest.TestCase):
@@ -47,11 +52,18 @@ class LifecycleTests(unittest.TestCase):
             hub = self._hub()
             await hub.start()
             try:
-                # No command was sent to the robot: the map is read through the provider.
+                # No command was sent to the robot: the map is read through the provider and
+                # the M6 reads are read-only driver methods, never commands.
                 self.assertEqual(
                     self.driver.method_names(),
                     [],
                     "startup commanded the robot",
+                )
+                # This profile has no automation capability, so start-up performs no read at
+                # all and the state says why (instead of polling a 20003 RCP forever).
+                self.assertEqual(self.driver.reads, [])
+                self.assertEqual(
+                    hub.state["automation"]["error"], "not supported by this robot"
                 )
                 self.assertEqual(self.provider.active_map_calls, 1)
                 self.assertEqual(self.provider.load_scene_calls, 1)
@@ -59,6 +71,30 @@ class LifecycleTests(unittest.TestCase):
                 self.assertTrue(state["connected"])
                 self.assertEqual(state["device"]["brand"], "fake")
                 self.assertTrue(state["map"]["loaded"])
+            finally:
+                await hub.close()
+
+        asyncio.run(scenario())
+
+    def test_startup_reads_are_read_only_with_an_automation_capable_profile(self) -> None:
+        from server.robot import AutomationCapabilities, RobotCapabilities
+
+        capabilities = RobotCapabilities(
+            automation=AutomationCapabilities(schedules=True, plans=True, trace=True)
+        )
+        driver = FakeDriver(
+            capabilities=capabilities, map_provider=FakeMapProvider()
+        )
+
+        async def scenario() -> None:
+            hub = RobotHub(self.settings, driver=driver)
+            await hub.start()
+            try:
+                self.assertEqual(driver.commands, [], "startup commanded the robot")
+                self.assertEqual(
+                    set(driver.reads), {"read_automation", "read_mission"}
+                )
+                self.assertEqual(hub.state["automation"]["error"], None)
             finally:
                 await hub.close()
 
@@ -109,6 +145,111 @@ class LifecycleTests(unittest.TestCase):
             log = hub.state["log"]
             self.assertEqual(log[-1]["rcp"], "move")
             self.assertEqual(log[-1]["body"], {"act": "stop"})
+
+        asyncio.run(scenario())
+
+
+class StartupWireReadsTests(unittest.TestCase):
+    """Wire-level proof: connecting plus the M6 monitor reads send `get*` RCPs only."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_every_startup_and_monitor_read_is_a_get_rcp(self) -> None:
+        settings = Settings(simulate=True, map_cache_dir=Path(self.tmp.name))
+        ecovacs = EcovacsSettings(
+            email="me@example.com",
+            password="secret",
+            country="DE",
+            device=None,
+            force_class="twunby",
+            profile="",
+            client_id_file=Path("/tmp/ecovacs-lifecycle-test-id"),
+            turn_rate_deg_s=51.4,
+        )
+        link = FakeRobotLink(
+            simulated=True,
+            device_class="twunby",
+            device_info={
+                "did": "did-1",
+                "name": "Simulated robot",
+                "class": "twunby",
+                "model": "SIMULATED",
+                "ui_logic": "pascal_ww_h_pascalh5",
+                "profile_supported": True,
+            },
+        )
+        link.typed_responses = {
+            "getCachedMapInfo": simmaps.cached_map_info_reply(),
+            "getMapInfo_V2": simmaps.map_info_reply(),
+            "getMapSet_V2": lambda body: simmaps.map_set_reply(
+                str((body or {}).get("type", "ar"))
+            ),
+        }
+        link.responses = {
+            "getSched_V2": simmaps.sched_reply(),
+            "getQuickCommand": simmaps.quick_command_reply(),
+            "getTimeZone": simmaps.timezone_reply(),
+            "getWorkState": simmaps.work_state_reply(),
+            "getMapTrace": lambda body: simmaps.trace_reply(),
+        }
+        driver = EcovacsDriver(settings, ecovacs, link=link)
+        hub = RobotHub(settings, driver=driver)
+
+        async def scenario() -> None:
+            await hub.start()
+            try:
+                self.assertTrue(
+                    await wait_until(
+                        lambda: any(
+                            rcp == "getMapTrace" for rcp, _ in link.sent
+                        ),
+                        timeout=2.0,
+                    ),
+                    "the mission monitor never read the trace",
+                )
+                reads = [rcp for rcp, _ in link.sent] + [
+                    rcp for rcp, _ in link.sent_typed
+                ]
+                self.assertTrue(reads, "no read reached the link")
+                self.assertTrue(
+                    all(rcp.startswith("get") for rcp in reads),
+                    f"a non-get RCP reached the robot: {reads}",
+                )
+                for expected in (
+                    "getCachedMapInfo",
+                    "getMapInfo_V2",
+                    "getMapSet_V2",
+                    "getSched_V2",
+                    "getQuickCommand",
+                    "getTimeZone",
+                    "getWorkState",
+                    "getStats",
+                    "getMapTrace",
+                ):
+                    self.assertIn(expected, reads)
+                for forbidden in (
+                    "move",
+                    "charge",
+                    "clean_V2",
+                    "setWorkMode",
+                    "stationAction",
+                ):
+                    self.assertNotIn(forbidden, reads)
+                self.assertEqual(driver.capabilities.automation.as_dict(),
+                                 {"schedules": True, "plans": True, "trace": True})
+                # The initial automation read landed in state.
+                self.assertEqual(hub.state["automation"]["error"], None)
+            finally:
+                before_close = len(link.sent) + len(link.sent_typed)
+                await hub.close()
+                self.assertEqual(
+                    len(link.sent) + len(link.sent_typed),
+                    before_close,
+                    "an idle shutdown sent a robot command",
+                )
+                self.assertTrue(link.stopped)
 
         asyncio.run(scenario())
 

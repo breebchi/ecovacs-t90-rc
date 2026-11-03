@@ -8,12 +8,14 @@ The short version, measured on a T90 PRO OMNI (fw 1.103.0):
 
 * ``getMapInfo_V2`` -> base64 + zstd of a JSON list of vector layers, coordinates in mm;
 * ``getMapSet_V2``  -> base64 + zstd of a JSON list of room records (no polygons);
-* ``getMapTrace``   -> base64 + zstd of packed 5-byte records, not a floorplan;
+* ``getMapTrace``   -> base64 + LZMA (7z variant) of packed 5-byte records, not a floorplan;
 * none of the three is a bitmap, and none carries a pixel size or resolution.
 
 The compression scheme is the one deebot-client calls "7z or zstd": a zstd frame when the
-first four bytes are ``28 b5 2f fd``, otherwise LZMA/7z. The T90 answers with zstd; the
-LZMA path is kept so the decoder also explains older models instead of failing obscurely.
+first four bytes are ``28 b5 2f fd``, otherwise LZMA/7z. Measured on the T90 (fw 1.103.0):
+the map payloads (``getMapInfo_V2`` / ``getMapSet_V2``) are zstd, while ``getMapTrace``
+pages are LZMA (7z). The decoder sniffs the frame, so both paths work; the LZMA path is also
+what the measured trace uses, and it explains older models instead of failing obscurely.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import binascii
 import json
 import lzma
 import struct
-from typing import Any
+from typing import Any, Sequence
 
 from .replies import reply_body
 
@@ -428,6 +430,23 @@ def decode_trace(value: str | None, *, start: int = 0, total: int | None = None)
         "decompressed_bytes": len(data),
         "points": points,
     }
+
+
+def encode_trace_points(points: Sequence[Sequence[Any]]) -> str:
+    """Encode trace points as a raw 5-byte-record page the decoder reads back.
+
+    This is the simulator/test encoder (the gateway never writes to a robot). It wraps the
+    records in a zstd frame; the measured T90 trace pages are LZMA, and
+    :func:`decode_trace` accepts either because the frame is sniffed. Each point is
+    ``(x, y, connected)`` (two values means connected); `connected=False` sets the pen-up bit.
+    """
+    records = bytearray()
+    for point in points:
+        x = int(point[0])
+        y = int(point[1])
+        connected = True if len(point) < 3 else bool(point[2])
+        records += struct.pack("<hhB", x, y, 0 if connected else 0x80)
+    return base64.b64encode(_compress_zstd(bytes(records))).decode("ascii")
 
 
 # --------------------------------------------------------------------------------------

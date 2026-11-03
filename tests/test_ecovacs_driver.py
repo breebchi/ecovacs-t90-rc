@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from server.brands.ecovacs.config import EcovacsSettings  # noqa: E402
 from server.brands.ecovacs.driver import BRAND_NAME, EcovacsDriver  # noqa: E402
+from server.brands.ecovacs.link import CloudLink  # noqa: E402
 from server.brands.ecovacs.models import LEGACY_MODEL, T90_MODEL  # noqa: E402
 from server.config import Settings  # noqa: E402
 from server.robot import (  # noqa: E402
@@ -450,6 +451,83 @@ class CommandResultTests(StartedDriverTestCase):
             self.assertIn("mqtt connection lost", str(context.exception))
 
         self.run_started(scenario)
+
+
+class CloudLinkTransportTests(unittest.TestCase):
+    """An empty raw_response means the command never reached the robot, not "code 0"."""
+
+    class _DeadDevice:
+        async def execute_command(self, command):  # noqa: ANN001 - duck-typed deebot Device
+            return {}
+
+    def test_send_raises_on_an_empty_reply(self) -> None:
+        async def scenario() -> None:
+            link = CloudLink(_ecovacs())
+            link._device = self._DeadDevice()  # noqa: SLF001 - injection point under test
+            with self.assertRaises(RuntimeError) as context:
+                await link.send("move", {"act": "forward"})
+            self.assertIn("no reply", str(context.exception))
+
+        asyncio.run(scenario())
+
+    def test_send_typed_raises_on_an_empty_reply(self) -> None:
+        async def scenario() -> None:
+            link = CloudLink(_ecovacs())
+            link._device = self._DeadDevice()  # noqa: SLF001
+            with self.assertRaises(RuntimeError) as context:
+                await link.send_typed("getPos")
+            self.assertIn("no reply", str(context.exception))
+            self.assertIn("getPos", str(context.exception))
+
+        asyncio.run(scenario())
+
+
+class RefreshStateTests(StartedDriverTestCase):
+    """The motion tracker's live read: typed getPos + getWorkState, error tolerant."""
+
+    def test_refresh_state_reads_pose_and_work_state_through_typed_commands(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            await driver.refresh_state()
+            self.assertEqual(
+                [rcp for rcp, _ in link.sent_typed], ["getPos", "getWorkState"]
+            )
+            self.assertEqual([body for _, body in link.sent_typed], [None, None])
+            self.assertEqual(
+                link.sent, [], "a typed read must not go through the raw command path"
+            )
+
+        self.run_started(scenario)
+
+    def test_refresh_state_tolerates_a_work_state_failure(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            # The work-state read is best effort: the pose still refreshed.
+            link.errors["getWorkState"] = TimeoutError("no reply")
+            await driver.refresh_state()
+            self.assertEqual(
+                [rcp for rcp, _ in link.sent_typed], ["getPos", "getWorkState"]
+            )
+
+        self.run_started(scenario)
+
+    def test_refresh_state_raises_when_the_pose_read_fails(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            # A failing getPos must not be masked by a working getWorkState: the tracker has
+            # to see "no pose update", not a successful refresh that settled on a stale pose.
+            link.errors["getPos"] = TimeoutError("no reply")
+            with self.assertRaises(RobotCommandError) as context:
+                await driver.refresh_state()
+            self.assertIn("refresh_state failed", str(context.exception))
+            self.assertIn("getPos", str(context.exception))
+
+        self.run_started(scenario)
+
+    def test_refresh_state_before_start_is_a_command_error(self) -> None:
+        async def scenario() -> None:
+            driver = _driver(_link())
+            with self.assertRaises(RobotCommandError):
+                await driver.refresh_state()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":
