@@ -446,14 +446,24 @@ point an AI client (Claude Desktop, Claude Code, Cursor, …) at `python -m serv
 ./start.sh                                            # or ./start.sh --simulate
 .venv/bin/python -m server.mcp_server --check         # gateway reachable? read-only
 .venv/bin/python -m server.mcp_server --print-config  # paste-ready client JSON
+
+# or let the helper do the wiring and the check for a specific client:
+.venv/bin/python tools/mcp_clients.py status                  # gateway + installed clients
+.venv/bin/python tools/mcp_clients.py print claude-code       # paste-ready, no writes
+.venv/bin/python tools/mcp_clients.py install codex --apply   # write the client config
+.venv/bin/python tools/mcp_clients.py verify                  # real MCP handshake, 14 tools
 ```
 
 Add the printed block to the client's MCP config (Claude Desktop: *Settings → Developer → Edit
 Config*), or for Claude Code:
 
 ```bash
-claude mcp add ecovacs-robot -- /abs/path/.venv/bin/python /abs/path/tools/mcp_server.py
+claude mcp add --scope user ecovacs-robot -- /abs/path/.venv/bin/python /abs/path/tools/mcp_server.py
 ```
+
+Per-client procedures for Claude Code, Claude Desktop, Codex CLI, OpenCode, Cursor, VS Code,
+Gemini CLI and other MCP hosts — exact paths, snippets, health checks, troubleshooting — are
+in [`docs/mcp-clients.md`](docs/mcp-clients.md).
 
 The tools are `robot_status` / `robot_map` (read-only), `robot_connect`, `robot_move` /
 `robot_turn` / `robot_stop`, `robot_goto`, `robot_clean_rooms`, `robot_set_work_mode`,
@@ -743,7 +753,7 @@ with missing keys, and no console errors — **84/84 checks**, screenshots
   before the HTTP call, dry-run for every command, `robot_stop` always sent. **Verified
   against the simulator first and later on the real T90** (status, a measured move, a turn and
   a return to the dock; recorded in [`docs/mcp.md#verification`](docs/mcp.md#verification)).
-  Guide: [`docs/mcp.md`](docs/mcp.md).
+  Guide: [`docs/mcp.md`](docs/mcp.md); client wiring: [`docs/mcp-clients.md`](docs/mcp-clients.md).
 - **done** — brand/model-pluggable architecture: the core depends on the interfaces in
   `server/robot/` (`RobotDriver`, `EventSource`, `MapProvider`, `RobotLink`, `BrandPlugin`);
   all Ecovacs code is in `server/brands/ecovacs/`. A brand is a *family*: its model catalogue
@@ -840,9 +850,13 @@ web/viewport.js       forward/inverse map viewport transform (also unit-tested u
 tools/login.py        one-time interactive login
 tools/probe.py        protocol probe: devices, dump, mapdump, step, move, goto, rooms, raw, stop
 tools/mcp_server.py   launcher for `python -m server.mcp_server` used by AI-client configs
+tools/mcp_clients.py  print/install/uninstall/verify MCP client configs (Claude Code/Desktop,
+                      Codex, OpenCode, Cursor, VS Code, Gemini CLI) and the stdio handshake
 tests/                unit tests + end-to-end suite (tests/support.py: brand-neutral fakes)
 docs/architecture.md  layers, interfaces, flows, canonical vocabulary, SOLID mapping
 docs/mcp.md           MCP guide: AI-client setup, the 14 tools, safety model, verification
+docs/mcp-clients.md   wiring the MCP bridge into AI hosts: per-client configs, helper script,
+                      health checks, troubleshooting, verification record
 docs/adding-a-brand.md brand-family guide: catalogue, protocol patterns, next-generation walkthrough
 docs/protocol.md      protocol reference: transport, topics, commands, error codes
 docs/findings.md      measurements on real hardware, and how to take more

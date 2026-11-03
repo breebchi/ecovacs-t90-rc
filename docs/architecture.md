@@ -634,5 +634,6 @@ capabilities, tests) is in [`adding-a-brand.md`](adding-a-brand.md).
 | [`map-format.md`](map-format.md) | the measured `getMapInfo_V2`/`getMapSet_V2` schema and the decoder |
 | [`activity-view-plan.md`](activity-view-plan.md) | the current-activity contract and simulator model |
 | [`mcp.md`](mcp.md) | the MCP bridge: AI-client setup, the 14 tools, and its safety model |
+| [`mcp-clients.md`](mcp-clients.md) | wiring the bridge into AI hosts: per-client configs, the helper script, health checks, troubleshooting |
 | `server/robot/__init__.py` | the interface package docstring: contracts, SOLID summary, what to import |
 | `tests/support.py` | `FakeDriver`, `FakeEventBus`, `FakeMapProvider`, `FakeBrandPlugin`, `FakeRobotLink` — the executable version of these contracts |

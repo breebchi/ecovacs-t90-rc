@@ -149,6 +149,16 @@ claude mcp add ecovacs-robot -e ROBOT_MCP_GATEWAY_URL=http://127.0.0.1:9000 -- /
 output rather than hand-editing the paths above. Any other stdio MCP client takes the same
 `command` + `args` + `env` triple.
 
+For the other hosts — **OpenAI Codex CLI, OpenCode, Cursor, VS Code (GitHub Copilot Chat),
+Gemini CLI** — and for a helper that prints/installs/removes these configs and verifies the
+handshake, see [`docs/mcp-clients.md`](mcp-clients.md):
+
+```bash
+.venv/bin/python tools/mcp_clients.py status                  # gateway + installed clients
+.venv/bin/python tools/mcp_clients.py install codex --apply   # or :cursor, :opencode, ...
+.venv/bin/python tools/mcp_clients.py verify                  # real stdio handshake, 14 tools
+```
+
 ### 4. First call
 
 Ask the agent for state first:
@@ -508,7 +518,10 @@ The MCP smoke test refuses unless `GET /api/state` reports `simulated: true`, ex
   `ROBOT_MCP_DRY_RUN=1` and one read-only `robot_status`);
 - the Claude Desktop GUI and other third-party clients. The config formats were checked with
   `claude mcp add`/`claude mcp list` (Claude Code CLI, isolated config) and the SDK's own
-  client, not by clicking through each app;
+  client, not by clicking through each app. The follow-up client-wiring milestone verified
+  Claude Code, Codex CLI and OpenCode end-to-end in isolated homes and checked the remaining
+  config formats against the vendors' docs — see
+  [`docs/mcp-clients.md#verification-record`](mcp-clients.md#8-verification-record);
 - the streamable-HTTP transport against a non-local client;
 - turning accuracy — the simulator does not model the T90 turn acts, so `robot_turn` was
   verified to send the command and report, not to rotate the robot;
