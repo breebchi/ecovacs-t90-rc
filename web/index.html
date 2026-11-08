@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Robot control</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=1">
 </head>
 <body>
 
@@ -14,6 +14,7 @@
   <span class="badge" id="conn-badge">offline</span>
   <span class="badge" id="mode-badge" hidden></span>
   <span class="grow"></span>
+  <button id="btn-control">Take control</button>
   <button id="btn-connect">Connect</button>
   <button id="btn-disconnect" disabled>Disconnect</button>
 </header>
@@ -142,9 +143,9 @@
       <span class="val" id="map-target-room">—</span>
     </div>
     <span class="grow"></span>
-    <label class="dry-run" title="Confirming prints the payload instead of sending it; the robot is never commanded in this mode.">
+    <label class="dry-run" title="Confirming validates the request with the service without commanding the robot.">
       <input type="checkbox" id="map-dry-run">
-      Dry run — print only, never send
+      Preview — validate without movement
     </label>
   </div>
 
@@ -168,17 +169,9 @@
   </div>
 
   <p class="hint" id="map-hint">
-    Vector floorplan from <code>getMapInfo_V2</code>; room names/centres from
-    <code>getMapSet_V2</code>. The robot marker updates live. <strong>Point</strong> mode
-    hovers/clicks a millimetre target; <strong>Room</strong> mode shows each room's name and
-    id, and taps add or remove rooms so several can be cleaned together. In both modes the
-    first click only selects — nothing is sent until you confirm. A room clean uses the
-    count below (per selected room) and the robot's <em>current</em> work mode, shown in the
-    confirmation. <strong>Dry run</strong> prints the payload instead of sending it. The
-    blue house is the charging station; <strong>Return to station</strong> sends
-    <code>charge {"act":"go"}</code>. <strong>Cleaned path</strong> draws the trail from
-    <code>getMapTrace</code> that the robot reports for the current (or last) run — also
-    read-only.
+    Select a point to clean, or select room IDs for a room clean. Confirming submits one
+    action in this map frame. Preview validates without movement. The blue house marks
+    the station; the cleaned-path overlay is read-only.
   </p>
 </section>
 
@@ -214,11 +207,11 @@
   <section class="panel">
     <h2>Manual control</h2>
     <div class="pad">
-      <button class="fwd"   data-act="forward"   title="forward (W) — about 1.0 m">▲<small>1.0 m</small></button>
+      <button class="fwd"   data-act="forward"   title="forward (W)">▲<small>forward</small></button>
       <button class="left"  data-act="turnLeft"  title="turn left (A) — angle not yet measured">◀<small id="turn-left-label">45°</small></button>
       <button class="stop"  data-act="stop"      title="stop (space)">■<small>stop</small></button>
       <button class="right" data-act="turnRight" title="turn right (D) — angle not yet measured">▶<small id="turn-right-label">45°</small></button>
-      <button class="back"  data-act="backward"  title="backward (S) — about 0.4 m">▼<small>0.4 m</small></button>
+      <button class="back"  data-act="backward"  title="backward (S)">▼<small>back</small></button>
     </div>
     <div class="row" style="margin-bottom:8px">
       <label>pulses per tap</label>
@@ -234,14 +227,12 @@
     </div>
     <button class="danger panic" id="btn-panic">STOP EVERYTHING</button>
     <p class="hint">
-      Forward/backward are one <code>move</code> command: <strong>≈0.97 m</strong> and
-      <strong>≈0.41 m</strong>. Turns are <em>different</em> — a bare turn runs ~200°, so the
-      gateway interrupts it: send <code>turnLeft</code>, wait <code>angle ÷ 50°/s</code>, send
-      <code>stop</code>. Measured: a 565 ms hold produced 28°. Accuracy is roughly ±5°.
+      Movement uses the selected model's calibration. Action acceptance does not confirm
+      displacement or completion. Check fresh observations after each step.
     </p>
     <p class="hint">
       <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> step · <kbd>space</kbd> stop ·
-      watchdog stops everything if this tab goes quiet for
+      manual-control heartbeat expires if this tab goes quiet for
       <span id="wd-ms">1500</span> ms
     </p>
   </section>
@@ -262,11 +253,11 @@
     </div>
 
     <div class="row" style="margin-top:12px">
-      <label>Go to point</label>
+      <label>Clean at point (mm)</label>
     </div>
     <div class="row">
-      <input id="goto-x" type="number" placeholder="x" style="width:110px" step="50">
-      <input id="goto-y" type="number" placeholder="y" style="width:110px" step="50">
+      <input aria-label="Point x in millimetres" id="goto-x" type="number" placeholder="x" style="width:110px" step="50">
+      <input aria-label="Point y in millimetres" id="goto-y" type="number" placeholder="y" style="width:110px" step="50">
       <button id="btn-goto">Send</button>
       <button id="btn-here" title="use the robot's current position">Current</button>
     </div>
@@ -275,7 +266,7 @@
       <label>Rooms</label>
     </div>
     <div class="row">
-      <input id="rooms-input" class="grow" placeholder="e.g. 3, 7">
+      <input aria-label="Room IDs" id="rooms-input" class="grow" placeholder="e.g. 3, 7">
       <label>×</label>
       <input id="rooms-count" type="number" value="1" min="1" max="5" style="width:64px">
       <button id="btn-rooms">Clean</button>
@@ -286,8 +277,8 @@
     </div>
 
     <p class="hint">
-      Point and room commands ride on <code>clean_V2</code>. Set the mode first — the robot
-      applies the current work mode to a point clean, it does not take a per-command mode.
+      Point and room cleaning use the robot's current work mode. Apply a mode before
+      starting a clean when needed. Stop may return a cleaning robot to its station.
     </p>
 
     <h2 style="margin-top:18px">Raw RCP</h2>
@@ -296,8 +287,7 @@
       <input id="raw-body" class="grow" placeholder='{"act":"forward","a":0}'>
       <button id="btn-raw">Send</button>
     </div>
-    <p class="hint">This is the escape hatch the whole project is based on. Anything the app
-      can do is an RCP on this wire.</p>
+    <p class="hint">Development commands require explicit application policy and control. Unknown outcomes keep the robot busy.</p>
   </section>
 
   <!-- ---------------- status ---------------- -->
@@ -331,6 +321,6 @@
 </div>
 
 <script src="/static/viewport.js"></script>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=1"></script>
 </body>
 </html>

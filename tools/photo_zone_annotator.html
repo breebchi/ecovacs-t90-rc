@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Photo zone experiment — local floor measurements</title>
+<style>
+body {font:16px system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px;color:#17242c;background:#f5f7f8}
+label {display:block;margin:14px 0} input,textarea,button {font:inherit} input[type=text],textarea {box-sizing:border-box;width:100%;padding:8px}
+textarea {min-height:160px} button {padding:10px 16px;margin:4px 8px 4px 0;min-height:44px}
+canvas {display:block;max-width:100%;height:auto;background:white;touch-action:manipulation;cursor:crosshair}
+#status {padding:12px;background:#e0edf2} .warning {color:#734000} #points {white-space:pre-wrap}
+</style>
+<h1>Photo-to-floor experiment</h1>
+<p>Photos stay in this browser. No robot connection. Measure a flat floor grid before use.</p>
+<p class="warning">The template contains nominal coordinates. Replace them with your measurements. Results are local-floor accuracy, not robot-map accuracy or cleaning coverage.</p>
+<label>1. Load capture-template.json or a saved capture <input id="template" type="file" accept=".json,application/json"></label>
+<label>2. Load the original JPEG or PNG photo <input id="photo" type="file" accept="image/jpeg,image/png"></label>
+<label>Run ID <input id="run" type="text" placeholder="E1-2m-front-r1" required></label>
+<label>Phone and lens <input id="device" type="text" placeholder="Model, rear main lens, zoom"></label>
+<label>Measured floor points, millimetres <textarea id="ground" aria-describedby="ground-help" spellcheck="false"></textarea></label>
+<p id="ground-help">Load a template, edit floor_mm only, then apply. A–D are calibration corners in perimeter order; E–H are independent checks.</p>
+<button id="apply" disabled>Apply measured coordinates</button>
+<label>Capture notes <textarea id="notes" placeholder="Distance, lens height, lighting, view, setup time, failures"></textarea></label>
+<p id="status" role="status" aria-live="polite">Load a template and photo to begin.</p>
+<button id="undo" disabled>Undo last point</button><button id="export" disabled>Export capture JSON</button>
+<p>Click the exact centre of each floor mark in order. You can also edit pixel coordinates in the exported JSON for precise keyboard entry.</p>
+<canvas id="canvas" aria-label="Photo annotation surface; point coordinates can also be entered in capture JSON"></canvas>
+<pre id="points"></pre>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+let capture = null, photo = null, imageName = "";
+let photoLoad = 0;
+const canvas = el("canvas"), ctx = canvas.getContext("2d");
+function message(text) { el("status").textContent = text; }
+function draw() {
+  if (photo) { canvas.width = photo.naturalWidth; canvas.height = photo.naturalHeight; ctx.drawImage(photo, 0, 0); }
+  else { canvas.width = 0; canvas.height = 0; }
+  const points = capture?.points || [];
+  const next = points.find(p => !p.pixel);
+  el("undo").disabled = !photo || !points.some(p => p.pixel);
+  el("export").disabled = !photo || !points.length || Boolean(next);
+  el("points").textContent = points.map(p => `${p.id} (${p.role}): ${p.pixel ? p.pixel.map(v => v.toFixed(2)).join(", ") : "unmarked"}`).join("\n");
+  if (!photo || !capture) return;
+  const radius = Math.max(5, canvas.width / 180);
+  ctx.font = `${Math.max(18, canvas.width / 70)}px system-ui`;
+  for (const p of points.filter(p => p.pixel)) {
+    ctx.fillStyle = p.role === "calibration" ? "#ffe14d" : "#45ff9b";
+    ctx.strokeStyle = "black"; ctx.lineWidth = Math.max(1, radius / 4);
+    ctx.beginPath(); ctx.arc(...p.pixel, radius, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.strokeText(p.id, p.pixel[0] + radius, p.pixel[1] - radius);
+    ctx.fillText(p.id, p.pixel[0] + radius, p.pixel[1] - radius);
+  }
+  message(next ? `Next: ${next.id} — ${next.role}, floor ${next.floor_mm.join(", ")} mm` : "All points marked. Export this capture and run the scorer.");
+}
+el("template").onchange = async event => {
+  try {
+    const data = JSON.parse(await event.target.files[0].text());
+    if (data.schema_version !== 1 || data.floor_frame !== "local-floor-mm" || !Array.isArray(data.points) || data.points.length < 8) throw Error("Use the generated capture template.");
+    capture = data;
+    // A new image must never inherit pixel annotations from another image.
+    capture.points.forEach(p => { p.pixel = null; });
+    el("run").value = data.run_id || ""; el("device").value = data.metadata?.device || "";
+    el("notes").value = data.metadata?.notes || "";
+    el("ground").value = JSON.stringify(data.points.map(({id, role, floor_mm}) => ({id, role, floor_mm})), null, 2);
+    el("apply").disabled = false; draw();
+  } catch (error) { message(error.message); }
+};
+el("apply").onclick = () => {
+  try {
+    const points = JSON.parse(el("ground").value);
+    if (!Array.isArray(points) || points.length < 8 || points.some(p => typeof p.id !== "string" || !["calibration", "check"].includes(p.role) || !Array.isArray(p.floor_mm) || p.floor_mm.length !== 2 || !p.floor_mm.every(Number.isFinite))) throw Error("Each point needs id, role and two numeric floor_mm values.");
+    capture.points = points.map(p => ({id:p.id, role:p.role, floor_mm:p.floor_mm, pixel:null}));
+    el("ground").value = JSON.stringify(points.map(({id, role, floor_mm}) => ({id, role, floor_mm})), null, 2); draw();
+  } catch (error) { message(error.message); }
+};
+el("photo").onchange = event => {
+  const load = ++photoLoad;
+  photo = null; imageName = "";
+  if (capture) capture.points.forEach(p => { p.pixel = null; });
+  draw();
+  const file = event.target.files[0];
+  if (!file) { message("Select a photo to begin."); return; }
+  message("Loading photo…");
+  const url = URL.createObjectURL(file), image = new Image();
+  image.onload = () => { URL.revokeObjectURL(url); if (load !== photoLoad) return; photo = image; imageName = file.name; draw(); };
+  image.onerror = () => { URL.revokeObjectURL(url); if (load !== photoLoad) return; message("Photo could not be decoded. Export an unchanged JPEG or PNG and retry."); };
+  image.src = url;
+};
+canvas.onclick = event => {
+  if (!photo || !capture) return;
+  const next = capture.points.find(p => !p.pixel); if (!next) return;
+  const bounds = canvas.getBoundingClientRect();
+  next.pixel = [(event.clientX - bounds.left) * canvas.width / bounds.width, (event.clientY - bounds.top) * canvas.height / bounds.height]; draw();
+};
+el("undo").onclick = () => { const last = [...capture.points].reverse().find(p => p.pixel); if (last) last.pixel = null; draw(); };
+el("export").onclick = () => {
+  if (!photo || !capture?.points.length || capture.points.some(p => !p.pixel)) return;
+  const run = el("run").value.trim(); if (!run) { message("Enter a unique run ID."); el("run").focus(); return; }
+  if (JSON.stringify(capture.points.map(({id, role, floor_mm}) => ({id, role, floor_mm})), null, 2) !== el("ground").value) { message("Apply your edited measured coordinates before exporting; then mark the points again."); return; }
+  capture.run_id = run; capture.image = {name:imageName, width:canvas.width, height:canvas.height};
+  capture.metadata = {...capture.metadata, device:el("device").value, notes:el("notes").value, annotated_at:new Date().toISOString()};
+  const url = URL.createObjectURL(new Blob([JSON.stringify(capture, null, 2) + "\n"], {type:"application/json"}));
+  const link = document.createElement("a"); link.href = url; link.download = run.replace(/[^a-zA-Z0-9_-]/g, "_") + ".capture.json"; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+</script>
+</html>

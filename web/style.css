@@ -44,7 +44,7 @@ h2 { font-size: 12px; margin: 0 0 10px; color: var(--muted); text-transform: upp
 }
 
 @media (max-width: 1080px) {
-  .grid { grid-template-columns: 1fr; }
+  .grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ---- map ---- */
@@ -182,6 +182,7 @@ label.dry-run input { accent-color: var(--warn); }
 .map-confirm-actions { display: flex; gap: 8px; }
 
 .panel {
+  min-width: 0;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -272,6 +273,7 @@ label { color: var(--muted); font-size: 12px; }
 .badge.bad { border-color: var(--danger); color: var(--danger); }
 
 .banner {
+  overflow-wrap: anywhere;
   border-radius: 8px;
   padding: 9px 12px;
   font-size: 13px;

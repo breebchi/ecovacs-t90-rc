@@ -16,6 +16,7 @@ it. Everything else belongs in a brand profile.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,17 +73,23 @@ class MotionCapabilities:
     already carries the angle (hold is zero); `"none"` removes the capability.
     """
 
-    acts: frozenset[str] = field(default_factory=lambda: frozenset(CANONICAL_DRIVE_ACTS))
+    acts: frozenset[str] = field(default_factory=frozenset)
     style: str = "pulse"
-    pulse_gap_s: float = 5.5
-    min_interval_s: float = 0.25
-    turn_style: str = "hold"
-    turn_rate_deg_s: float | None = 51.4
-    turn_steps_deg: tuple[float, ...] = (15.0, 30.0, 45.0, 90.0, 180.0)
-    turn_min_hold_s: float = 0.06
+    pulse_gap_s: float = 0.0
+    min_interval_s: float = 0.0
+    turn_style: str = "none"
+    turn_rate_deg_s: float | None = None
+    turn_steps_deg: tuple[float, ...] = ()
+    turn_min_hold_s: float = 0.0
     turn_max_degrees: float = 360.0
 
     def __post_init__(self) -> None:
+        calibration = (self.pulse_gap_s, self.min_interval_s, self.turn_min_hold_s,
+                       self.turn_max_degrees, *self.turn_steps_deg)
+        if self.turn_rate_deg_s is not None:
+            calibration += (self.turn_rate_deg_s,)
+        if not all(math.isfinite(value) for value in calibration):
+            raise ValueError("motion calibration must be finite")
         _check_subset(self.acts, CANONICAL_DRIVE_ACTS, "drive acts")
         if self.style not in MOTION_STYLES:
             raise ValueError(f"unknown motion style {self.style!r}")
@@ -107,6 +114,8 @@ class MotionCapabilities:
         request becomes the minimum hold (a nudge) and anything beyond `turn_max_degrees`
         becomes one full revolution.
         """
+        if not math.isfinite(degrees):
+            raise ValueError("turn angle must be finite")
         if self.turn_style == "instant":
             return 0.0
         if self.turn_style == "none" or not self.turn_rate_deg_s:
@@ -132,9 +141,9 @@ class MotionCapabilities:
 class CleaningCapabilities:
     """Which cleaning entry points exist, and in which work modes."""
 
-    work_modes: frozenset[str] = field(default_factory=lambda: frozenset(CANONICAL_WORK_MODES))
-    clean_types: frozenset[str] = field(default_factory=lambda: frozenset(CANONICAL_CLEAN_TYPES))
-    room_count_max: int = 5
+    work_modes: frozenset[str] = field(default_factory=frozenset)
+    clean_types: frozenset[str] = field(default_factory=frozenset)
+    room_count_max: int = 1
 
     def __post_init__(self) -> None:
         _check_subset(self.work_modes, CANONICAL_WORK_MODES, "work modes")
@@ -160,7 +169,7 @@ class CleaningCapabilities:
 class StationCapabilities:
     """Whether a charging station exists that the robot can be sent back to."""
 
-    available: bool = True
+    available: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {"available": self.available}
@@ -168,15 +177,15 @@ class StationCapabilities:
 
 @dataclass(frozen=True)
 class MapCapabilities:
-    """Whether a floorplan can be fetched, and in which units its coordinates are."""
+    """Floorplan support; adapters normalize all coordinates to millimetres."""
 
-    available: bool = True
+    available: bool = False
     units: str = "mm"
-    rooms: bool = True
+    rooms: bool = False
 
     def __post_init__(self) -> None:
-        if self.units not in MAP_UNITS:
-            raise ValueError(f"unknown map unit {self.units!r}")
+        if self.units != "mm":
+            raise ValueError("canonical map coordinates must use millimetres")
 
     def as_dict(self) -> dict[str, Any]:
         return {"available": self.available, "units": self.units, "rooms": self.rooms}
@@ -212,7 +221,18 @@ class RobotCapabilities:
     station: StationCapabilities = field(default_factory=StationCapabilities)
     map: MapCapabilities = field(default_factory=MapCapabilities)
     automation: AutomationCapabilities = field(default_factory=AutomationCapabilities)
-    raw_commands: bool = True
+    pose: bool = False
+    point_cleaning: bool = False
+    point_navigation: bool = False
+    stop_motion: bool = False
+    stop_cleaning_effect: str = "none"
+    raw_commands: bool = False
+
+    def __post_init__(self) -> None:
+        if self.stop_cleaning_effect not in {"none", "hold", "return", "unknown"}:
+            raise ValueError("invalid cleaning stop effect")
+        if (self.point_cleaning or self.point_navigation) and not self.map.available:
+            raise ValueError("point operations require a map")
 
     def supports_drive(self, act: str) -> bool:
         return self.motion.supports(act)
@@ -231,6 +251,11 @@ class RobotCapabilities:
             "station": self.station.as_dict(),
             "map": self.map.as_dict(),
             "automation": self.automation.as_dict(),
+            "pose": self.pose,
+            "point_cleaning": self.point_cleaning,
+            "point_navigation": self.point_navigation,
+            "stop_motion": self.stop_motion,
+            "stop_cleaning_effect": self.stop_cleaning_effect,
             "raw_commands": self.raw_commands,
         }
 

@@ -42,7 +42,7 @@ class PlanRoom:
     not interpret them.
     """
 
-    room_id: int
+    room_id: str
     count: int | None = None
     params: tuple[Any, ...] = ()
 

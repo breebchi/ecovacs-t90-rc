@@ -22,8 +22,7 @@ the required `a` filler, pulse motion, the ~51.4 deg/s held turn, work modes, ro
 and the V2 floorplan are all observed facts (see docs/findings.md and docs/protocol.md).
 `LEGACY_MODEL` is the older SpinLeft/SpinRight/trunAround generation; **it is UNVERIFIED** -
 no older-generation robot was available. Its act names come from the older protocol notes;
-its clean/map/work-mode support is inferred. It is kept selectable with `ECOVACS_PROFILE=legacy`
-/`ROBOT_PROFILE=legacy` precisely so somebody can measure it, and it must never be presented
+its clean/map/work-mode support is inferred. It is kept selectable with `ROBOT_PROFILE=legacy` precisely so somebody can measure it, and it must never be presented
 as measured until they do.
 
 Adding a generation is one `EcovacsModel` plus one `MODELS` entry (and tests); the gateway
@@ -170,7 +169,7 @@ class EcovacsModel:
             station=StationCapabilities(available=self.station_supported),
             map=MapCapabilities(
                 available=self.map_supported,
-                units=self.map_units,
+                units="mm",
                 rooms=self.map_rooms,
             ),
             automation=AutomationCapabilities(
@@ -178,6 +177,11 @@ class EcovacsModel:
                 plans=self.automation_plans,
                 trace=self.automation_trace,
             ),
+            pose=True,
+            point_cleaning=self.map_supported and "spot" in self.clean_types,
+            point_navigation=False,
+            stop_motion="stop" in self.drive_acts,
+            stop_cleaning_effect="return" if self.stop_clean_supported or self.station_supported else "none",
             raw_commands=self.raw_supported,
         )
 
@@ -209,7 +213,7 @@ T90_MODEL = _declare(
     EcovacsModel(
         profile=ModelProfile(
             id="t90",
-            label="Ecovacs T90 (measured)",
+            label="Ecovacs T90 (experimental service)",
             match=DeviceMatch(
                 device_classes=frozenset({T90_DEVICE_CLASS}),
                 # A renamed class still identifies itself in the marketing model string.
@@ -217,7 +221,7 @@ T90_MODEL = _declare(
             ),
             protocol="ecovacs-ngiot-v2",
             verified=True,
-            note="Measured on a DEEBOT T90 PRO OMNI (fw 1.103.0); see docs/findings.md.",
+            note="Historical calibration on DEEBOT T90 PRO OMNI fw 1.103.0; current service behavior is experimental pending hardware revalidation. See docs/findings.md.",
         ),
         drive_acts=_ALL_CANONICAL_ACTS,
         turn_acts=frozenset({"turnLeft", "turnRight", "turnAround"}),
@@ -250,7 +254,7 @@ T90_MODEL = _declare(
 #: was written, so act names come from the older protocol notes and everything else
 #: (clean types, work modes, timings, map support) is inferred. No device class or model
 #: pattern for that generation is known, so it never matches automatically - select it
-#: explicitly with `ECOVACS_PROFILE=legacy` / `ROBOT_PROFILE=legacy` to drive it, and measure
+#: explicitly with `ROBOT_PROFILE=legacy` to drive it, and measure
 #: it (`tools/probe.py step SpinLeft --angle <n> --yes`) before trusting it on hardware.
 LEGACY_MODEL = _declare(
     EcovacsModel(

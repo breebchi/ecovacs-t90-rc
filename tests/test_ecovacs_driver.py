@@ -11,6 +11,7 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
+from dataclasses import replace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,7 +125,7 @@ class IdentityTests(StartedDriverTestCase):
             self.assertTrue(identity.profile_supported)
             # Brand-neutral model metadata, surfaced through /api/state device.
             self.assertEqual(identity.profile, "t90")
-            self.assertEqual(identity.profile_label, "Ecovacs T90 (measured)")
+            self.assertEqual(identity.profile_label, "Ecovacs T90 (experimental service)")
             self.assertEqual(identity.protocol, "ecovacs-ngiot-v2")
             self.assertIs(identity.profile_verified, True)
             self.assertIs(driver.model, T90_MODEL)
@@ -308,15 +309,51 @@ class MovePayloadTests(StartedDriverTestCase):
             self.assertEqual(link.sent[-1], ("move", {"act": "turnLeft", "a": 178}))
             await driver.move("turnLeft")
             self.assertEqual(link.sent[-1], ("move", {"act": "turnLeft", "a": 0}))
-            await driver.begin_turn("left", heading=178)
+            await driver.begin_turn("left", degrees=30, heading=178)
             self.assertEqual(link.sent[-1], ("move", {"act": "turnLeft", "a": 178}))
-            await driver.begin_turn("right")
+            await driver.begin_turn("right", degrees=30)
             self.assertEqual(link.sent[-1], ("move", {"act": "turnRight", "a": 0}))
             await driver.end_turn()
             self.assertEqual(link.sent[-1], ("move", {"act": "stop"}))
             await driver.stop_motion()
             self.assertEqual(link.sent[-1], ("move", {"act": "stop"}))
 
+        self.run_started(scenario)
+
+    def test_exact_turn_receives_degrees_and_needs_no_end_send(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            driver._capabilities = replace(driver.capabilities,
+                motion=replace(driver.capabilities.motion, turn_style="instant"))
+            await driver.begin_turn("right", degrees=42.5, heading=178)
+            self.assertEqual(link.sent, [("move", {"act": "turnRight", "a": 42.5})])
+            await driver.end_turn()
+            self.assertEqual(len(link.sent), 1)
+        self.run_started(scenario)
+
+    def test_stop_is_independent_of_ordinary_drive_acts(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            driver._capabilities = replace(driver.capabilities,
+                motion=replace(driver.capabilities.motion, acts=frozenset()))
+            await driver.stop_motion()
+            self.assertEqual(link.sent, [("move", {"act": "stop"})])
+        self.run_started(scenario)
+
+    def test_invalid_angle_never_sends(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            for angle in (0, -1, 361, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    await driver.begin_turn("left", degrees=angle)
+            self.assertEqual(link.sent, [])
+        self.run_started(scenario)
+
+    def test_point_cleaning_cannot_be_mistaken_for_navigation(self) -> None:
+        async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
+            self.assertTrue(driver.capabilities.point_cleaning)
+            self.assertFalse(driver.capabilities.point_navigation)
+            self.assertEqual(driver.capabilities.stop_cleaning_effect, "return")
+            with self.assertRaises(UnsupportedCommand):
+                await driver.navigate_to_point(1, 2)
+            self.assertEqual(link.sent, [])
         self.run_started(scenario)
 
     def test_legacy_move_payloads_have_no_a_field(self) -> None:
@@ -327,7 +364,7 @@ class MovePayloadTests(StartedDriverTestCase):
             self.assertEqual(link.sent[-1], ("move", {"act": "SpinRight"}))
             await driver.move("turnAround", heading=178)
             self.assertEqual(link.sent[-1], ("move", {"act": "trunAround"}))
-            await driver.begin_turn("left", heading=178)
+            await driver.begin_turn("left", degrees=30, heading=178)
             self.assertEqual(link.sent[-1], ("move", {"act": "SpinLeft"}))
             await driver.end_turn()
             self.assertEqual(link.sent[-1], ("move", {"act": "stop"}))
@@ -339,7 +376,7 @@ class MovePayloadTests(StartedDriverTestCase):
             with self.assertRaises(ValueError):
                 await driver.move("warp")
             with self.assertRaises(ValueError):
-                await driver.begin_turn("sideways")
+                await driver.begin_turn("sideways", degrees=30)
             self.assertEqual(link.sent, [])
 
         self.run_started(scenario)
@@ -350,7 +387,7 @@ class CommandPayloadTests(StartedDriverTestCase):
         async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
             await driver.go_home()
             self.assertEqual(link.sent[-1], ("charge", {"act": "go"}))
-            await driver.go_to_point(3200, 1800)
+            await driver.clean_at_point(3200, 1800)
             self.assertEqual(
                 link.sent[-1],
                 (
@@ -361,7 +398,7 @@ class CommandPayloadTests(StartedDriverTestCase):
                     },
                 ),
             )
-            await driver.clean_rooms([1, 2], count=2)
+            await driver.clean_rooms(["1", "2"], count=2)
             self.assertEqual(
                 link.sent[-1],
                 (
@@ -400,9 +437,9 @@ class CommandPayloadTests(StartedDriverTestCase):
     def test_legacy_goto_and_room_cleaning_are_unsupported(self) -> None:
         async def scenario(driver: EcovacsDriver, link: FakeRobotLink) -> None:
             with self.assertRaises(UnsupportedCommand):
-                await driver.go_to_point(100, 200)
+                await driver.clean_at_point(100, 200)
             with self.assertRaises(UnsupportedCommand):
-                await driver.clean_rooms([1])
+                await driver.clean_rooms(["1"])
             self.assertIsNone(driver.map_provider)
             # Auto cleaning is declared by the legacy profile and still goes out.
             await driver.start_clean()
@@ -496,6 +533,28 @@ class RefreshStateTests(StartedDriverTestCase):
                 link.sent, [], "a typed read must not go through the raw command path"
             )
 
+        self.run_started(scenario)
+
+    def test_refresh_state_normalizes_explicit_idle_without_sdk_event(self) -> None:
+        from server.robot import StateEvent
+        async def scenario(driver, link):
+            observed = []
+            async def receive(event):
+                observed.append(event.state)
+            driver.events.on(StateEvent, receive)
+            await driver.refresh_state()
+            self.assertEqual(observed, [], "success without a reading is not evidence")
+            for code, data, expected in [
+                (0, {"robotState": {"state": "idle"}, "stationState": {"state": "idle"}}, ["idle"]),
+                (0, {"robotState": {"state": "idle"}, "stationState": {"state": "goCharging"}}, []),
+                (0, {"robotState": {"state": "idle"}, "stationState": {"state": "idle"}, "paused": 1}, []),
+                (5, {"robotState": {"state": "idle"}, "stationState": {"state": "idle"}}, []),
+                (0, {"stationState": {"state": "idle"}}, []),
+            ]:
+                observed.clear()
+                link.typed_responses["getWorkState"] = {"resp": {"body": {"code": code, "data": data}}}
+                await driver.refresh_state()
+                self.assertEqual(observed, expected)
         self.run_started(scenario)
 
     def test_refresh_state_tolerates_a_work_state_failure(self) -> None:

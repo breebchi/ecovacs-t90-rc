@@ -17,6 +17,7 @@ recording driver (no robot, no network) and pin:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import sys
 import tempfile
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from server.contracts import Caller
 from server.config import Settings  # noqa: E402
 from server.hub import RobotHub  # noqa: E402
 from server.map_service import MapServiceError  # noqa: E402
@@ -78,7 +80,7 @@ class HubTestCase(unittest.TestCase):
             map_cache_dir=Path(self.tmp.name),
         )
         driver = TimedDriver(
-            capabilities=capabilities or RobotCapabilities(),
+            capabilities=capabilities or FakeDriver().capabilities,
             map_provider=map_provider,
         )
         return RobotHub(settings, driver=driver), driver
@@ -86,8 +88,8 @@ class HubTestCase(unittest.TestCase):
 
 class StateAndLimitTests(HubTestCase):
     def test_capabilities_device_and_limits_are_published(self) -> None:
-        capabilities = RobotCapabilities(
-            motion=MotionCapabilities(pulse_gap_s=2.5, turn_rate_deg_s=60.0)
+        capabilities = replace(FakeDriver().capabilities,
+            motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=2.5, turn_rate_deg_s=60.0)
         )
 
         async def scenario() -> None:
@@ -104,14 +106,13 @@ class StateAndLimitTests(HubTestCase):
                 self.assertEqual(limits["watchdog_ms"], 750)
                 self.assertEqual(limits["pulse_gap_ms"], 1250)
                 self.assertEqual(limits["turn_rate_deg_s"], 60.0)
-                self.assertEqual(limits["turn_step_deg"], 45.0)
             finally:
                 await hub.close()
 
         asyncio.run(scenario())
 
     def test_pulse_gap_falls_back_to_the_brand_capability(self) -> None:
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=5.5))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=5.5))
 
         async def scenario() -> None:
             hub, _ = self.make(capabilities=capabilities, pulse_gap_s=None)
@@ -126,13 +127,13 @@ class StateAndLimitTests(HubTestCase):
 
 class DrivePulseTests(HubTestCase):
     def test_one_move_per_pulse_with_the_brand_gap(self) -> None:
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=0.06))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.06))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities, pulse_gap_s=None)
             await hub.start()
             try:
-                await hub.drive("forward", 3)
+                await hub._drive("forward", 3)
                 self.assertTrue(
                     await wait_until(
                         lambda: len(driver.move_times) == 3
@@ -163,13 +164,13 @@ class DrivePulseTests(HubTestCase):
     def test_settings_pulse_gap_overrides_the_brand(self) -> None:
         # The brand says 10 s; the configured override must win (the test would time out
         # on a 2 s wait if the hub used the capability).
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=10.0))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=10.0))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities, pulse_gap_s=0.05)
             await hub.start()
             try:
-                await hub.drive("forward", 2)
+                await hub._drive("forward", 2)
                 self.assertTrue(
                     await wait_until(
                         lambda: len(driver.move_times) == 2, timeout=1.5
@@ -193,7 +194,7 @@ class DrivePulseTests(HubTestCase):
                     )
                 )
                 self.assertEqual(hub.state["position"], {"x": 100, "y": 200, "a": 90})
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 self.assertTrue(await wait_until(lambda: driver.calls("move")))
                 self.assertEqual(driver.calls("move")[0][1], {"heading": 90})
             finally:
@@ -202,15 +203,15 @@ class DrivePulseTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_stop_wins_immediately(self) -> None:
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=0.5))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.5))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.drive("forward", 5)
+                await hub._drive("forward", 5)
                 self.assertTrue(await wait_until(lambda: len(driver.move_times) >= 1))
-                await hub.drive("stop")
+                await hub.stop(Caller(id="test"))
                 self.assertEqual(driver.method_names()[-1], "stop_motion")
                 self.assertIsNone(hub.state["driving"])
                 moves_after_stop = len(driver.move_times)
@@ -233,17 +234,17 @@ class DrivePulseTests(HubTestCase):
         # Regression: a cancelled pulse loop must not clear the overlay of the sequence that
         # replaced it. Before the epoch guard, tapping the same direction again silently
         # dropped the new sequence's commands (its loop saw driving == None and returned).
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=0.2))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.2))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities, pulse_gap_s=None)
             await hub.start()
             try:
-                await hub.drive("forward", 3)
+                await hub._drive("forward", 3)
                 self.assertTrue(
                     await wait_until(lambda: len(driver.calls("move")) == 1)
                 )
-                await hub.drive("forward", 3)  # same act: supersedes the first sequence
+                await hub._drive("forward", 3)  # same act: supersedes the first sequence
                 self.assertTrue(
                     await wait_until(
                         lambda: len(driver.calls("move")) == 4
@@ -263,13 +264,13 @@ class DrivePulseTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_overlay_drives_the_activity_history(self) -> None:
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=0.15))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.15))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.drive("forward", 2)
+                await hub._drive("forward", 2)
                 self.assertTrue(await wait_until(lambda: len(driver.move_times) == 1))
                 state = hub.state
                 self.assertEqual(state["driving"], "forward")
@@ -298,18 +299,18 @@ class DrivePulseTests(HubTestCase):
 
 class TurnTests(HubTestCase):
     def test_hold_turn_begins_holds_and_ends(self) -> None:
-        capabilities = RobotCapabilities(
-            motion=MotionCapabilities(turn_rate_deg_s=360.0)
+        capabilities = replace(FakeDriver().capabilities,
+            motion=replace(FakeDriver().capabilities.motion, turn_rate_deg_s=360.0)
         )
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.turn("left", 90)  # 90 / 360 = 0.25 s hold
+                await hub._turn_angle("left", 90)  # 90 / 360 = 0.25 s hold
                 self.assertEqual(len(driver.calls("begin_turn")), 1)
                 self.assertEqual(driver.calls("begin_turn")[0][0], ("left",))
-                self.assertEqual(driver.calls("begin_turn")[0][1], {"heading": None})
+                self.assertEqual(driver.calls("begin_turn")[0][1], {"heading": None, "degrees": 90})
                 state = hub.state
                 self.assertEqual(state["driving"], "turnLeft")
                 self.assertEqual(state["activity"]["robot"]["detail"], "turnLeft")
@@ -332,17 +333,17 @@ class TurnTests(HubTestCase):
     def test_superseded_turn_does_not_clear_the_new_overlay(self) -> None:
         # Regression: the hold loop of a replaced turn must not clear the overlay of the new
         # turn when its cancellation finally runs (same epoch-guard class as the pulse fix).
-        capabilities = RobotCapabilities(
-            motion=MotionCapabilities(turn_rate_deg_s=10.0)
+        capabilities = replace(FakeDriver().capabilities,
+            motion=replace(FakeDriver().capabilities.motion, turn_rate_deg_s=10.0)
         )
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.turn("left", 9)  # 9 / 10 = 0.9 s hold
+                await hub._turn_angle("left", 9)  # 9 / 10 = 0.9 s hold
                 self.assertEqual(hub.state["driving"], "turnLeft")
-                await hub.turn("left", 9)  # replaces the first hold
+                await hub._turn_angle("left", 9)  # replaces the first hold
                 await asyncio.sleep(0.05)  # let the cancelled loop's finally run
                 self.assertEqual(
                     hub.state["driving"],
@@ -368,7 +369,7 @@ class TurnTests(HubTestCase):
         # it, a robot whose turn does not self-terminate can keep rotating (the watchdog now
         # correctly exempts a bounded hold), so the hub must fall back to an explicit stop
         # instead of masking the failure.
-        capabilities = RobotCapabilities(motion=MotionCapabilities(turn_rate_deg_s=360.0))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, turn_rate_deg_s=360.0))
 
         for mode in ("raise", "reject"):
             with self.subTest(mode=mode):
@@ -383,7 +384,7 @@ class TurnTests(HubTestCase):
                         )
                     await hub.start()
                     try:
-                        await hub.turn("left", 90)  # 90 / 360 = 0.25 s hold
+                        await hub._turn_angle("left", 90)  # 90 / 360 = 0.25 s hold
                         self.assertTrue(
                             await wait_until(
                                 lambda: len(driver.calls("end_turn")) == 1
@@ -399,15 +400,15 @@ class TurnTests(HubTestCase):
                 asyncio.run(scenario())
 
     def test_instant_turn_sends_no_hold_and_no_end(self) -> None:
-        capabilities = RobotCapabilities(
-            motion=MotionCapabilities(turn_style="instant", turn_rate_deg_s=None)
+        capabilities = replace(FakeDriver().capabilities,
+            motion=replace(FakeDriver().capabilities.motion, turn_style="instant", turn_rate_deg_s=None)
         )
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.turn("right", 90)
+                await hub._turn_angle("right", 90)
                 self.assertEqual(len(driver.calls("begin_turn")), 1)
                 self.assertIsNone(hub.state["driving"])
                 await asyncio.sleep(0.1)
@@ -446,13 +447,13 @@ class TurnTests(HubTestCase):
         # Default T90 watchdog is 1.5 s and the measured rate is 51.4 deg/s, so any turn
         # over ~77 degrees holds longer than the watchdog. That hold is server-side work
         # ending in end_turn (a stop), not a client that went quiet: it must complete.
-        capabilities = RobotCapabilities(motion=MotionCapabilities(turn_rate_deg_s=200.0))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, turn_rate_deg_s=200.0))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities, watchdog_s=0.12)
             await hub.start()
             try:
-                await hub.turn("left", 90)  # 90 / 200 = 0.45 s hold, well past the watchdog
+                await hub._turn_angle("left", 90)  # 90 / 200 = 0.45 s hold, well past the watchdog
                 self.assertEqual(hub.state["driving"], "turnLeft")
                 self.assertTrue(
                     await wait_until(
@@ -476,7 +477,7 @@ class PanicStopTests(HubTestCase):
             hub, driver = self.make()
             await hub.start()
             try:
-                await hub.stop_everything()
+                await hub.stop(Caller(id="test"))
                 self.assertEqual(driver.method_names(), ["stop_motion"])
                 self.assertEqual(driver.calls("stop_cleaning"), [])
             finally:
@@ -493,7 +494,7 @@ class PanicStopTests(HubTestCase):
                     try:
                         await driver.publish(StateEvent(state=reported))
                         self.assertEqual(hub.state["state"], reported)
-                        await hub.stop_everything()
+                        await hub.stop(Caller(id="test"))
                         self.assertEqual(
                             driver.method_names(), ["stop_motion", "stop_cleaning"]
                         )
@@ -509,7 +510,7 @@ class PanicStopTests(HubTestCase):
             try:
                 await driver.publish(StateEvent(state="cleaning"))
                 driver.fail_methods.add("stop_cleaning")
-                await hub.stop_everything()  # must not raise
+                await hub.stop(Caller(id="test"))  # must not raise
                 self.assertEqual(driver.method_names(), ["stop_motion", "stop_cleaning"])
             finally:
                 await hub.close()
@@ -519,25 +520,25 @@ class PanicStopTests(HubTestCase):
 
 class InterruptTests(HubTestCase):
     def test_autonomous_command_stops_a_running_pulse_with_stop_motion(self) -> None:
-        capabilities = RobotCapabilities(motion=MotionCapabilities(pulse_gap_s=0.5))
+        capabilities = replace(FakeDriver().capabilities, motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.5))
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=capabilities)
             await hub.start()
             try:
-                await hub.drive("forward", 5)
+                await hub._drive("forward", 5)
                 self.assertTrue(await wait_until(lambda: driver.calls("move")))
                 driver.clear()
-                await hub.return_to_station()
+                await hub._return_to_station()
                 self.assertEqual(driver.method_names(), ["stop_motion", "go_home"])
                 self.assertIsNone(hub.state["driving"])
 
                 # A different act, so this test isolates the interrupt behaviour rather
                 # than the (separately reported) same-act re-drive race.
-                await hub.drive("backward", 5)
+                await hub._drive("backward", 5)
                 self.assertTrue(await wait_until(lambda: driver.calls("move")))
                 driver.clear()
-                await hub.clean_rooms([1], count=1)
+                await hub._clean_rooms([1], count=1)
                 self.assertEqual(
                     driver.method_names(), ["stop_motion", "clean_rooms"]
                 )
@@ -551,9 +552,9 @@ class InterruptTests(HubTestCase):
             hub, driver = self.make()
             await hub.start()
             try:
-                await hub.return_to_station()
-                await hub.clean_rooms([1], count=1)
-                await hub.start_clean()
+                await hub._return_to_station()
+                await hub._clean_rooms([1], count=1)
+                await hub._start_clean()
                 self.assertEqual(
                     driver.method_names(), ["go_home", "clean_rooms", "start_clean"]
                 )
@@ -564,9 +565,9 @@ class InterruptTests(HubTestCase):
 
 
 class CapabilityValidationTests(HubTestCase):
-    def test_goto_requires_the_spot_clean_capability(self) -> None:
-        no_spot = RobotCapabilities(
-            cleaning=CleaningCapabilities(clean_types=frozenset({"auto"}))
+    def test_point_cleaning_requires_the_explicit_capability(self) -> None:
+        no_spot = replace(FakeDriver().capabilities,
+            cleaning=CleaningCapabilities(clean_types=frozenset({"auto"})), point_cleaning=False
         )
 
         async def scenario() -> None:
@@ -574,29 +575,29 @@ class CapabilityValidationTests(HubTestCase):
             await hub.start()
             try:
                 with self.assertRaises(UnsupportedCommand):
-                    await hub.goto(10, 20)
-                self.assertEqual(driver.calls("go_to_point"), [])
+                    await hub._clean_at_point(10, 20)
+                self.assertEqual(driver.calls("clean_at_point"), [])
             finally:
                 await hub.close()
 
             # The hub validates the clean type; a brand without map support (the legacy
             # Ecovacs profile) raises from the driver itself, which is a 400 at the API.
-            no_map = RobotCapabilities(map=MapCapabilities(available=False))
+            no_map = replace(FakeDriver().capabilities, map=MapCapabilities(available=False), point_cleaning=False)
             hub, driver = self.make(capabilities=no_map)
             driver.enforce_capabilities = True
             await hub.start()
             try:
                 with self.assertRaises(UnsupportedCommand):
-                    await hub.goto(10, 20)
+                    await hub._clean_at_point(10, 20)
             finally:
                 await hub.close()
 
             hub, driver = self.make()
             await hub.start()
             try:
-                await hub.goto(3200, 1800)
+                await hub._clean_at_point(3200, 1800)
                 self.assertEqual(
-                    driver.calls("go_to_point")[0], ((3200, 1800), {})
+                    driver.calls("clean_at_point")[0], ((3200, 1800), {})
                 )
             finally:
                 await hub.close()
@@ -604,7 +605,7 @@ class CapabilityValidationTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_clean_rooms_validates_capability_rooms_and_count(self) -> None:
-        no_rooms = RobotCapabilities(
+        no_rooms = replace(FakeDriver().capabilities,
             cleaning=CleaningCapabilities(clean_types=frozenset({"auto"}))
         )
 
@@ -613,7 +614,7 @@ class CapabilityValidationTests(HubTestCase):
             await hub.start()
             try:
                 with self.assertRaises(UnsupportedCommand):
-                    await hub.clean_rooms([1], count=1)
+                    await hub._clean_rooms([1], count=1)
                 self.assertEqual(driver.calls("clean_rooms"), [])
             finally:
                 await hub.close()
@@ -624,11 +625,11 @@ class CapabilityValidationTests(HubTestCase):
                 for rooms, count in (([], 1), ([1], 0), ([1], 6)):
                     with self.subTest(rooms=rooms, count=count):
                         with self.assertRaises(ValueError):
-                            await hub.clean_rooms(rooms, count)
+                            await hub._clean_rooms(rooms, count)
                 self.assertEqual(driver.calls("clean_rooms"), [])
-                await hub.clean_rooms([1, 2], count=2)
+                await hub._clean_rooms([1, 2], count=2)
                 self.assertEqual(
-                    driver.calls("clean_rooms")[0], (([1, 2],), {"count": 2})
+                    driver.calls("clean_rooms")[0], ((["1", "2"],), {"count": 2})
                 )
             finally:
                 await hub.close()
@@ -636,7 +637,7 @@ class CapabilityValidationTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_set_mode_validates_the_declared_work_modes(self) -> None:
-        vacuum_only = RobotCapabilities(
+        vacuum_only = replace(FakeDriver().capabilities,
             cleaning=CleaningCapabilities(work_modes=frozenset({"vacuum"}))
         )
 
@@ -645,10 +646,10 @@ class CapabilityValidationTests(HubTestCase):
             await hub.start()
             try:
                 with self.assertRaises(ValueError) as context:
-                    await hub.set_mode("mop")
+                    await hub._set_mode("mop")
                 self.assertIn("vacuum", str(context.exception))
                 self.assertEqual(driver.calls("set_work_mode"), [])
-                await hub.set_mode("vacuum")
+                await hub._set_mode("vacuum")
                 self.assertEqual(
                     driver.calls("set_work_mode")[0], (("vacuum",), {})
                 )
@@ -658,8 +659,8 @@ class CapabilityValidationTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_drive_act_is_validated_but_stop_always_works(self) -> None:
-        forward_only = RobotCapabilities(
-            motion=MotionCapabilities(acts=frozenset({"forward", "stop"}))
+        forward_only = replace(FakeDriver().capabilities,
+            motion=replace(FakeDriver().capabilities.motion, acts=frozenset({"forward", "stop"}))
         )
 
         async def scenario() -> None:
@@ -667,8 +668,8 @@ class CapabilityValidationTests(HubTestCase):
             await hub.start()
             try:
                 with self.assertRaises(ValueError):
-                    await hub.drive("backward")
-                await hub.drive("stop")
+                    await hub._drive("backward")
+                await hub.stop(Caller(id="test"))
                 self.assertEqual(driver.method_names(), ["stop_motion"])
             finally:
                 await hub.close()
@@ -676,14 +677,14 @@ class CapabilityValidationTests(HubTestCase):
         asyncio.run(scenario())
 
     def test_raw_is_rejected_when_the_capability_is_absent(self) -> None:
-        no_raw = RobotCapabilities(raw_commands=False)
+        no_raw = replace(FakeDriver().capabilities, raw_commands=False)
 
         async def scenario() -> None:
             hub, driver = self.make(capabilities=no_raw)
             await hub.start()
             try:
                 with self.assertRaises(ValueError) as context:
-                    await hub.send("getPos")
+                    await hub._send_raw("getPos")
                 self.assertIn("raw commands", str(context.exception))
                 self.assertEqual(driver.calls("send_raw"), [])
             finally:
@@ -701,7 +702,7 @@ class CapabilityValidationTests(HubTestCase):
             )
             await hub.start()
             try:
-                returned = await hub.send("getPos", ["deebotPos"])
+                returned = await hub._send_raw("getPos", ["deebotPos"])
                 self.assertEqual(returned, reply)
                 self.assertEqual(
                     driver.calls("send_raw")[0],
@@ -725,7 +726,7 @@ class CommandLogTests(HubTestCase):
             hub, driver = self.make()
             await hub.start()
             try:
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 self.assertTrue(
                     await wait_until(lambda: hub.state["driving"] is None)
                 )
@@ -750,7 +751,7 @@ class CommandLogTests(HubTestCase):
             )
             await hub.start()
             try:
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 self.assertTrue(
                     await wait_until(
                         lambda: "20011" in (hub.state["error"] or "")

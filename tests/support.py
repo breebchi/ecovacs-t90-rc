@@ -34,6 +34,8 @@ from server.robot import (
     MissionReadout,
     ModelProfile,
     RobotCapabilities,
+    MotionCapabilities, CleaningCapabilities, StationCapabilities, MapCapabilities,
+    CANONICAL_DRIVE_ACTS, CANONICAL_WORK_MODES, CANONICAL_CLEAN_TYPES,
     RobotCommandError,
     RobotEvent,
     RobotIdentity,
@@ -134,7 +136,7 @@ _METHOD_RCP: dict[str, str] = {
     "begin_turn": "move",
     "end_turn": "move",
     "go_home": "charge",
-    "go_to_point": "clean_V2",
+    "clean_at_point": "clean_V2",
     "clean_rooms": "clean_V2",
     "start_clean": "clean_V2",
     "stop_cleaning": "clean_V2",
@@ -171,7 +173,15 @@ class FakeDriver:
             device_id="fake-did",
             ui_logic="fake_ui",
         )
-        self.capabilities = capabilities or RobotCapabilities()
+        self.capabilities = capabilities or RobotCapabilities(
+            motion=MotionCapabilities(acts=frozenset(CANONICAL_DRIVE_ACTS), pulse_gap_s=5.5,
+                min_interval_s=0.25, turn_style="hold", turn_rate_deg_s=51.4,
+                turn_steps_deg=(15.0, 30.0, 45.0, 90.0, 180.0), turn_min_hold_s=0.06),
+            cleaning=CleaningCapabilities(work_modes=frozenset(CANONICAL_WORK_MODES),
+                clean_types=frozenset(CANONICAL_CLEAN_TYPES), room_count_max=5),
+            station=StationCapabilities(available=True), map=MapCapabilities(available=True, rooms=True),
+            pose=True, point_cleaning=True, stop_motion=True, stop_cleaning_effect="return", raw_commands=True,
+        )
         self.events = events or FakeEventBus()
         self.map_provider = map_provider
         self.start_error = start_error
@@ -280,7 +290,7 @@ class FakeDriver:
         override = self.results.get(method)
         if override is not None:
             return override
-        return CommandResult(rcp=rcp or _METHOD_RCP[method], body=body, code=0, message="ok")
+        return CommandResult(rcp=rcp or _METHOD_RCP[method], body=body, acknowledgement="accepted", code=0, message="ok")
 
     def _enforce(self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         if not self.enforce_capabilities:
@@ -298,7 +308,7 @@ class FakeDriver:
         elif method == "go_home":
             if not caps.station.available:
                 raise UnsupportedCommand("no charging station")
-        elif method in {"go_to_point", "clean_rooms"}:
+        elif method in {"clean_at_point", "clean_rooms"}:
             if not caps.map.available:
                 raise UnsupportedCommand("no map support")
             if method == "clean_rooms" and not caps.supports_clean_type("rooms"):
@@ -324,11 +334,11 @@ class FakeDriver:
     async def stop_motion(self) -> CommandResult:
         return await self._command("stop_motion", (), {}, {"act": "stop"})
 
-    async def begin_turn(self, direction: str, *, heading: int | None = None) -> CommandResult:
+    async def begin_turn(self, direction: str, *, degrees: float, heading: int | None = None) -> CommandResult:
         body: dict[str, Any] = {"act": direction}
         if heading is not None:
             body["a"] = int(heading)
-        return await self._command("begin_turn", (direction,), {"heading": heading}, body)
+        return await self._command("begin_turn", (direction,), {"heading": heading, "degrees": degrees}, body)
 
     async def end_turn(self) -> CommandResult:
         return await self._command("end_turn", (), {}, {"act": "stop"})
@@ -337,11 +347,14 @@ class FakeDriver:
     async def go_home(self) -> CommandResult:
         return await self._command("go_home", (), {}, {"act": "go"})
 
-    async def go_to_point(self, x: int, y: int) -> CommandResult:
+    async def clean_at_point(self, x: int, y: int) -> CommandResult:
         body = {"act": "start", "content": {"type": "mapPoint", "value": f"{x},{y}"}}
-        return await self._command("go_to_point", (x, y), {}, body)
+        return await self._command("clean_at_point", (x, y), {}, body)
 
-    async def clean_rooms(self, rooms: Sequence[int], count: int = 1) -> CommandResult:
+    async def navigate_to_point(self, x: int, y: int) -> CommandResult:
+        return await self._command("navigate_to_point", (x, y), {}, {"x": x, "y": y}, rcp="navigate")
+
+    async def clean_rooms(self, rooms: Sequence[str], count: int = 1) -> CommandResult:
         value = ";".join(f"{count},{room}" for room in rooms)
         body = {"act": "start", "content": {"type": "freeClean", "value": value}}
         return await self._command("clean_rooms", (list(rooms),), {"count": count}, body)
@@ -368,6 +381,7 @@ def simple_scene() -> dict[str, Any]:
     """A tiny but canonical two-room scene: the minimum a `MapProvider` must return."""
     return {
         "units": "mm",
+        "frame_id": "fake:fake-map",
         "bounds": {
             "min_x": 0,
             "min_y": 0,
@@ -401,7 +415,7 @@ def simple_scene() -> dict[str, Any]:
                         {"x": 400, "y": 5600},
                     ],
                     "point_count": 4,
-                    "room_id": 1,
+                    "room_id": "1",
                     "name": "Room one",
                 },
                 {
@@ -414,15 +428,15 @@ def simple_scene() -> dict[str, Any]:
                         {"x": 4000, "y": 5600},
                     ],
                     "point_count": 4,
-                    "room_id": 2,
+                    "room_id": "2",
                     "name": "Room two",
                 },
             ],
             "blockline": [],
         },
         "rooms": [
-            {"id": 1, "name": "Room one", "center_x_mm": 2000, "center_y_mm": 3000},
-            {"id": 2, "name": "Room two", "center_x_mm": 5800, "center_y_mm": 3000},
+            {"id": "1", "name": "Room one", "center_x_mm": 2000, "center_y_mm": 3000},
+            {"id": "2", "name": "Room two", "center_x_mm": 5800, "center_y_mm": 3000},
         ],
     }
 
@@ -445,6 +459,7 @@ class FakeMapProvider:
             if descriptor is not None
             else MapDescriptor(
                 mid="fake-map",
+                frame_id="fake:fake-map",
                 name="Fake map",
                 angle_deg=0,
                 revision={"mid": "fake-map", "backup_id": "1", "mts": 1700000000},

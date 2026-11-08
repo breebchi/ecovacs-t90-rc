@@ -22,7 +22,7 @@ is backed up next to the original, and a second identical install is a no-op.
 
 'status' answers "is the gateway reachable and which clients are installed/configured";
 'verify' launches the real stdio MCP server exactly as a client would and checks it lists
-the 14 tools (this sends no HTTP: MCP initialize/list_tools never contact the gateway).
+the service tools (this sends no HTTP: MCP initialize/list_tools never contact the gateway).
 
 The step-by-step procedure, per-client config paths and troubleshooting live in
 'docs/mcp-clients.md'; the bridge itself (tools, safety model, verification record) is
@@ -64,7 +64,9 @@ DEFAULT_GATEWAY_URL = "http://127.0.0.1:8766"
 DEFAULT_HTTP_URL = "http://127.0.0.1:8767/mcp"
 
 #: Display only: the MCP server exposes this many tools (pinned by tests/test_mcp_server.py).
-TOOL_COUNT = 14
+sys.path.insert(0, str(REPO_ROOT))
+from server.mcp_server.server import TOOL_NAMES
+TOOL_COUNT = len(TOOL_NAMES)
 
 DOCS = "docs/mcp-clients.md"
 
@@ -529,10 +531,10 @@ def _destination(spec: ClientSpec, cfg: Config) -> str:
 # gateway probe (read-only)
 # ======================================================================================
 def probe_gateway(url: str, timeout_s: float = 2.0) -> dict[str, Any]:
-    """GET /api/state read-only. Returns {reachable, connected, ...}; never raises."""
+    """GET /api/observation read-only. Returns {reachable, connected, ...}; never raises."""
     result: dict[str, Any] = {"url": url, "reachable": False, "connected": False}
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/api/state", timeout=timeout_s) as response:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/observation", timeout=timeout_s) as response:
             state = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         result["error"] = str(exc)
@@ -540,11 +542,13 @@ def probe_gateway(url: str, timeout_s: float = 2.0) -> dict[str, Any]:
     if not isinstance(state, dict):
         result["error"] = "the gateway answered, but not with a JSON object"
         return result
+    observation = state
+    state = observation.get("state") or {}
     activity = state.get("activity") if isinstance(state.get("activity"), dict) else {}
     robot = activity.get("robot") if isinstance(activity.get("robot"), dict) else {}
     result.update(
         reachable=True,
-        connected=bool(state.get("connected")),
+        connected=bool(observation.get("connected")),
         simulated=bool(state.get("simulated")),
         state=state.get("state"),
         battery=state.get("battery"),

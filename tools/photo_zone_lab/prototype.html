@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Photo zone prototype</title>
+<style>
+*{box-sizing:border-box}body{font:16px system-ui,sans-serif;margin:0;background:#f3f5f7;color:#172a36}main{max-width:1300px;margin:auto;padding:24px}h1{margin:0 0 8px}p{line-height:1.5}button,input{font:inherit}button{padding:9px 14px;border:1px solid #8798a5;border-radius:5px;background:white;color:inherit;cursor:pointer}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible,canvas:focus-visible{outline:3px solid #1764b3;outline-offset:3px}.controls{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0;align-items:center}.setup{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}.setup label{display:flex;flex-direction:column;gap:5px;font-size:14px}.setup input{width:100%;padding:7px;border:1px solid #9aabb6;border-radius:4px;background:white}.setup .confirm{flex-direction:row;align-items:center}.confirm input{width:auto}.panes{display:grid;grid-template-columns:1fr 1fr;gap:18px}.pane{background:white;border:1px solid #ccd5da;border-radius:8px;padding:14px;min-width:0}.pane h2{font-size:18px;margin:0 0 12px}canvas{display:block;width:100%;height:auto;aspect-ratio:4/3;background:#e8edf0;touch-action:manipulation}#status{padding:12px;background:#e0ebf4;min-height:48px;white-space:pre-wrap}#details{font-size:14px;white-space:pre-wrap}small{color:#415764}@media(max-width:750px){main{padding:14px}.panes{grid-template-columns:1fr}h1{font-size:25px}}
+</style></head><body><main>
+<h1>Photo → map zone</h1><p>Detect a temporary marker, select a floor polygon, and inspect its proposed envelope. This prototype never sends robot commands. Physical accuracy and cleaning coverage are unmeasured.</p>
+<div class="controls"><button id="demo">Load synthetic demo</button><button id="gateway">Read gateway snapshot</button><strong id="source">No photo loaded</strong></div>
+<details open><summary>Photo, profiles and matched snapshot</summary><p><small>Use the original, unrotated image matching your camera profile. Real photos require measured marker mounting and a matched stationary robot pose. See the local runbook for automatic camera calibration.</small></p>
+<div class="setup">
+<label>Original photo<input id="photo" type="file" accept="image/png,image/jpeg"></label>
+<label>Camera profile JSON<input id="camera" type="file" accept=".json,application/json"></label>
+<label>Reference profile JSON<input id="reference" type="file" accept=".json,application/json"></label>
+<label>Matched map snapshot JSON<input id="snapshot" type="file" accept=".json,application/json"></label>
+<label>Photo capture time (with timezone)<input id="captured_at" type="text" placeholder="2026-11-04T14:30:00+01:00"></label>
+<label class="confirm"><input id="stationary_confirmed" type="checkbox">Robot remained stationary between photo and snapshot</label>
+<label>Stationary interval start (with timezone)<input id="stationary_from" type="text" placeholder="ISO 8601 timestamp"></label>
+<label>Stationary interval end (with timezone)<input id="stationary_until" type="text" placeholder="ISO 8601 timestamp"></label>
+</div></details>
+<div class="controls"><button id="align" disabled>Detect marker and align</button><button id="undo" disabled>Undo vertex</button><button id="clear" disabled>Clear polygon</button><button id="finish" disabled>Finish and project polygon</button><button id="export" disabled>Export zone JSON</button><button id="rotate" disabled>Rotate map view 90°</button></div>
+<p id="status" role="status" aria-live="polite">Load the synthetic demo, or choose a photo, both profiles, and a matched snapshot.</p>
+<div class="panes"><section class="pane"><h2>Photo · original pixels</h2><canvas id="photoCanvas" width="800" height="600" tabindex="0" aria-label="Photo polygon selection. Tap to add vertices, or use arrow keys to move the crosshair and Enter to add a vertex."></canvas><p><small>After alignment, tap polygon corners in order. Keyboard: arrows move the crosshair, Shift moves faster, Enter adds a corner. Finish with the button above.</small></p></section>
+<section class="pane"><h2>Robot map · millimetres</h2><canvas id="mapCanvas" width="800" height="600" aria-label="Map preview with blue selected polygon and orange proposed envelope"></canvas><p><small>Blue: selected floor polygon. Orange dashed: proposed rectangular envelope, with zero added uncertainty margin. View rotation changes display only.</small></p></section></div><p id="details"></p>
+<script src="/viewport.js"></script><script src="/prototype.js"></script></main></body></html>

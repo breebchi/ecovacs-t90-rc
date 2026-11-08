@@ -177,6 +177,17 @@ class EventBus:
                     exc_info=True,
                 )
 
+    async def apply_work_state_reply(self, reply: Any) -> None:
+        # The SDK omits the robot event for an explicit idle/idle reply.
+        from .replies import reply_body, reply_code
+        data = reply_body(reply).get("data")
+        if reply_code(reply) != 0 or not isinstance(data, dict) or data.get("paused") == 1:
+            return
+        robot, station = data.get("robotState"), data.get("stationState")
+        if (isinstance(robot, dict) and robot.get("state") == "idle"
+                and isinstance(station, dict) and station.get("state") == "idle"):
+            await self._publish(StateEvent(state="idle"))
+
     # -- native handlers -------------------------------------------------------------
     async def _on_battery(self, event: Any) -> None:
         battery = getattr(event, "battery", None)
@@ -227,7 +238,7 @@ class EventBus:
     async def _on_rooms(self, event: Any) -> None:
         await self._publish(
             RoomsEvent(
-                rooms=tuple(getattr(room, "id", room) for room in getattr(event, "rooms", ()) or ())
+                rooms=tuple(str(getattr(room, "id", room)) for room in getattr(event, "rooms", ()) or ())
             )
         )
 

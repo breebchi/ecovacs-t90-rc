@@ -86,7 +86,7 @@ class T90MapServiceTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [(room["id"], room["name"]) for room in scene["rooms"]],
-                    [(1, "Living room"), (2, "Kitchen"), (3, "Bedroom")],
+                    [("1", "Living room"), ("2", "Kitchen"), ("3", "Bedroom")],
                 )
                 self.assertEqual(len(scene["layers"]["outline"][0]["points"]), 5)
                 self.assertTrue(scene["layers"]["room"][0]["closed"])
@@ -392,11 +392,51 @@ class GenericMapServiceTests(unittest.TestCase):
     def test_scene_missing_required_keys_is_rejected(self) -> None:
         async def run() -> None:
             with tempfile.TemporaryDirectory() as directory:
-                provider = FakeMapProvider(scene={"units": "mm", "bounds": {}, "layers": {}})
+                provider = FakeMapProvider(scene={"units": "mm", "frame_id": "fake:fake-map", "bounds": {}, "layers": {}})
                 with self.assertRaises(MapServiceError) as context:
                     await MapService(Path(directory), provider).ensure()
                 self.assertIn("missing rooms", str(context.exception))
 
+        asyncio.run(run())
+
+    def test_native_centimetres_are_normalized_by_provider(self) -> None:
+        class CentimetreProvider(FakeMapProvider):
+            async def load_scene(self, descriptor):
+                scene = await super().load_scene(descriptor)
+                native_cm = {"x": 12.5, "y": 8.0}
+                scene["rooms"] = [{"id": "kitchen-west", "name": "Kitchen",
+                    "center_x_mm": native_cm["x"] * 10, "center_y_mm": native_cm["y"] * 10}]
+                return scene
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                scene = await MapService(Path(directory), CentimetreProvider()).ensure()
+                self.assertEqual(scene["frame_id"], "fake:fake-map")
+                self.assertEqual(scene["units"], "mm")
+                self.assertEqual(scene["rooms"][0]["id"], "kitchen-west")
+                self.assertEqual(scene["rooms"][0]["center_x_mm"], 125)
+        asyncio.run(run())
+
+    def test_noncanonical_units_or_wrong_frame_are_rejected(self) -> None:
+        async def run() -> None:
+            for key, value in (("units", "cm"), ("frame_id", "another-floor")):
+                with tempfile.TemporaryDirectory() as directory:
+                    scene = simple_scene()
+                    scene[key] = value
+                    with self.assertRaises(MapServiceError):
+                        await MapService(Path(directory), FakeMapProvider(scene=scene)).ensure()
+        asyncio.run(run())
+
+    def test_map_frame_change_refetches_even_with_same_revision(self) -> None:
+        async def run() -> None:
+            with tempfile.TemporaryDirectory() as directory:
+                provider = FakeMapProvider()
+                service = MapService(Path(directory), provider)
+                await service.ensure()
+                provider.descriptor = replace(provider.descriptor, frame_id="new-floor")
+                provider.scene["frame_id"] = "new-floor"
+                scene = await service.ensure()
+                self.assertEqual(provider.load_scene_calls, 2)
+                self.assertEqual(scene["frame_id"], "new-floor")
         asyncio.run(run())
 
     def test_scene_layers_must_be_a_mapping(self) -> None:

@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -45,7 +46,7 @@ DAY_EVERY_DAY = (True,) * 7
 
 
 def _capabilities(*, automation: bool = True, trace: bool = True) -> RobotCapabilities:
-    return RobotCapabilities(
+    return replace(FakeDriver().capabilities,
         automation=AutomationCapabilities(
             schedules=automation, plans=automation, trace=trace
         )
@@ -88,7 +89,7 @@ def _automation() -> AutomationSnapshot:
                 qcid="p1",
                 name="Fake plan",
                 mid=MID,
-                rooms=(PlanRoom(room_id=1, count=1), PlanRoom(room_id=2, count=1)),
+                rooms=(PlanRoom(room_id="1", count=1), PlanRoom(room_id="2", count=1)),
             ),
         ),
         schedules=(
@@ -326,7 +327,7 @@ class LastRunAdoptionTests(M6HubTestCase):
                     qcid="p1",
                     name="Fake plan",
                     mid=MID,
-                    rooms=(PlanRoom(room_id=1), PlanRoom(room_id=2)),
+                    rooms=(PlanRoom(room_id="1"), PlanRoom(room_id="2")),
                 ),
             ),
             schedules=(
@@ -375,7 +376,7 @@ class LastRunAdoptionTests(M6HubTestCase):
                     {"kind": "schedule", "sid": "s1", "confidence": "exact"},
                 )
                 self.assertEqual(mission["plan"]["qcid"], "p1")
-                self.assertEqual(mission["executed_rooms"], [1, 2])
+                self.assertEqual(mission["executed_rooms"], ["1", "2"])
                 self.assertEqual(
                     mission["progress"],
                     {"rooms_total": 2, "rooms_done": 2, "fraction": 1.0},
@@ -441,7 +442,7 @@ class LastRunAdoptionTests(M6HubTestCase):
                 summary = hub.state["mission"]
                 self.assertFalse(summary["active"])
                 self.assertEqual(summary["clean_id"], "c-new")
-                self.assertEqual(summary["executed_rooms"], [1, 2])
+                self.assertEqual(summary["executed_rooms"], ["1", "2"])
                 self.assertEqual(summary["progress"]["rooms_done"], 2)
                 self.assertEqual(summary["stats"], {"area": 5, "time_s": 600})
                 self.assertGreaterEqual(len(summary["samples"]), 1)
@@ -535,7 +536,7 @@ class LiveDockedRestartTests(M6HubTestCase):
                     {"kind": "schedule", "sid": "sim-1", "confidence": "exact"},
                 )
                 self.assertEqual(mission["plan"]["qcid"], "9001")
-                self.assertEqual(mission["executed_rooms"], [1, 2, 3])
+                self.assertEqual(mission["executed_rooms"], ["1", "2", "3"])
                 self.assertEqual(
                     mission["progress"],
                     {"rooms_total": 3, "rooms_done": 3, "fraction": 1.0},

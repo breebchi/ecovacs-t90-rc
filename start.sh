@@ -122,9 +122,10 @@ fi
 URL="http://${HOST}:${PORT}"
 # Connect on startup so the page is usable the moment it opens. If the login has lapsed the
 # gateway logs it and the UI still offers the Connect button.
-export ECOVACS_AUTOCONNECT=1
+export ROBOT_AUTOCONNECT=1
 if [ "$SIMULATE" -eq 1 ]; then
-  export ECOVACS_SIMULATE=1
+  export ROBOT_SIMULATE=1
+  export ECOVACS_ENV_FILE=/dev/null
   say "starting in SIMULATION mode (no robot, nothing moves)"
 fi
 

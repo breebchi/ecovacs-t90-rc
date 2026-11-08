@@ -128,13 +128,13 @@ class CloudLink:
                 names = ", ".join(
                     f"{d.get('deviceName')} ({str(d.get('did'))[:6]}…)" for d in devices
                 )
-                raise RuntimeError(f"several robots ({names}); set ECOVACS_DEVICE")
+                raise RuntimeError(f"several robots ({names}); set ROBOT_DEVICE")
             return devices[0]
         for dev in devices:
             haystack = f"{dev.get('did', '')} {dev.get('deviceName', '')}".lower()
             if wanted in haystack:
                 return dev
-        raise RuntimeError(f"no robot matched ECOVACS_DEVICE={wanted!r}")
+        raise RuntimeError(f"no robot matched ROBOT_DEVICE={wanted!r}")
 
     async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
         if self._device is None:

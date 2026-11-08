@@ -15,6 +15,7 @@ so the assertions are deterministic and fast.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import server.hub as hub_module  # noqa: E402
+from server.contracts import Caller
 from server.config import Settings  # noqa: E402
 from server.hub import RobotHub  # noqa: E402
 from server.robot import (  # noqa: E402
@@ -78,8 +80,8 @@ class MotionTrackingTestCase(unittest.TestCase):
             map_cache_dir=Path(self.tmp.name),
         )
         driver = FakeDriver(
-            capabilities=RobotCapabilities(
-                motion=MotionCapabilities(pulse_gap_s=0.0)  # a settings gap wins
+            capabilities=replace(FakeDriver().capabilities,
+                motion=replace(FakeDriver().capabilities.motion, pulse_gap_s=0.0)  # a settings gap wins
             )
         )
         return RobotHub(settings, driver=driver), driver
@@ -131,7 +133,7 @@ class MotionTrackingTestCase(unittest.TestCase):
                 driver.refresh_handler = self.pose_reader(
                     driver, [(0, 120, 0), (0, 320, 0), (0, 500, 0)]
                 )
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 # The tracker is published before the first poll: state.motion is not None.
                 motion = hub.state["motion"]
                 self.assertIsInstance(motion, dict)
@@ -163,7 +165,7 @@ class MotionTrackingTestCase(unittest.TestCase):
             try:
                 await self.publish_pose(driver, x=0, y=0, state="docked")
                 driver.refresh_handler = self.pose_reader(driver, [(0, 0, 0)])
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 motion = await self.wait_settled(hub)
                 self.assertIs(motion.get("settled"), True)
                 self.assertEqual(motion.get("distance_mm"), 0)
@@ -184,7 +186,7 @@ class MotionTrackingTestCase(unittest.TestCase):
                 await self.publish_pose(driver, x=0, y=0, state="docked")
                 driver.fail_methods.add("move")  # a link/transport failure, not a code
                 driver.refresh_handler = self.pose_reader(driver, [(0, 0, 0)])
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 motion = await self.wait_settled(hub)
                 self.assertIn("move", driver.method_names())
                 self.assertIsNotNone(hub.state["error"])
@@ -204,7 +206,7 @@ class MotionTrackingTestCase(unittest.TestCase):
             try:
                 await self.publish_pose(driver, x=0, y=0, state="idle")
                 driver.refresh_handler = self.pose_reader(driver, [(0, 0, 0)])
-                await hub.drive("forward", 2)
+                await hub._drive("forward", 2)
                 self.assertTrue(
                     await wait_until(lambda: len(driver.calls("move")) == 1)
                 )
@@ -230,7 +232,7 @@ class MotionTrackingTestCase(unittest.TestCase):
                 driver.refresh_handler = self.pose_reader(
                     driver, [(1200, 0, 0), (700, 0, 0), (200, 0, 0), (0, 0, 0)]
                 )
-                await hub.return_to_station()
+                await hub._return_to_station()
                 motion = hub.state["motion"]
                 self.assertEqual(motion.get("kind"), "return")
                 motion = await self.wait_settled(hub)
@@ -251,20 +253,17 @@ class MotionTrackingTestCase(unittest.TestCase):
             await hub.start()
             try:
                 await self.publish_pose(driver, x=1500, y=0, state="idle")
-                polls = {"count": 0}
-
                 async def refresh() -> None:
-                    polls["count"] += 1
                     # The first window shows the robot ignoring the charge (no movement);
                     # after the tracker re-sends it, the robot drives home.
-                    if polls["count"] <= 8:
+                    if len(driver.calls("go_home")) < 2:
                         await driver.publish(_positions(1500, 0, 0))
                     else:
                         await driver.publish(_positions(600, 0, 0))
 
                 driver.refresh_handler = refresh
                 with patch.object(hub_module, "_RETURN_START_TIMEOUT_S", 0.05):
-                    await hub.return_to_station()
+                    await hub._return_to_station()
                     motion = await self.wait_settled(hub)
                 self.assertIs(motion.get("retried"), True)
                 self.assertIs(motion.get("settled"), True)
@@ -286,7 +285,7 @@ class MotionTrackingTestCase(unittest.TestCase):
                 await self.publish_pose(driver, x=1500, y=0, state="idle")
                 driver.refresh_handler = self.pose_reader(driver, [(1500, 0, 0)])
                 with patch.object(hub_module, "_RETURN_START_TIMEOUT_S", 0.05):
-                    await hub.return_to_station()
+                    await hub._return_to_station()
                     motion = await self.wait_settled(hub)
                 self.assertIs(motion.get("retried"), True)
                 self.assertIs(motion.get("settled"), False)
@@ -308,11 +307,11 @@ class MotionTrackingTestCase(unittest.TestCase):
                 driver.refresh_handler = self.pose_reader(driver, [(1500, 0, 0)])
                 # The charge RCP takes a while to answer, as on the real cloud link.
                 driver.delay_s = 0.1
-                returning = asyncio.create_task(hub.return_to_station())
+                returning = asyncio.create_task(hub._return_to_station())
                 self.assertTrue(
                     await wait_until(lambda: len(driver.calls("go_home")) == 1)
                 )
-                await hub.stop_everything()
+                await hub.stop(Caller(id="test"))
                 await returning
                 self.assertIsNone(hub._motion_task)  # noqa: SLF001
                 await asyncio.sleep(0.25)
@@ -332,10 +331,10 @@ class MotionTrackingTestCase(unittest.TestCase):
                 await self.publish_pose(driver, x=1500, y=0, state="idle")
                 driver.refresh_handler = self.pose_reader(driver, [(1500, 0, 0)])
                 with patch.object(hub_module, "_RETURN_START_TIMEOUT_S", 0.05):
-                    await hub.return_to_station()
+                    await hub._return_to_station()
                     # Any command issued after the tracker starts (here a raw stop) must be
                     # allowed to win: the tracker may not auto-send another charge.
-                    await hub.send("move", {"act": "stop"})
+                    await hub._send_raw("move", {"act": "stop"})
                     motion = await self.wait_settled(hub)
                 self.assertIs(motion.get("retried"), False)
                 self.assertIs(motion.get("timeout"), True)
@@ -357,7 +356,7 @@ class MotionTrackingTestCase(unittest.TestCase):
 
                 driver.refresh_handler = broken
                 with patch.object(hub_module, "_RETURN_START_TIMEOUT_S", 0.05):
-                    await hub.return_to_station()
+                    await hub._return_to_station()
                     motion = await self.wait_settled(hub)
                 # The robot never moved, but the tracker could not prove that either: it
                 # must not re-send the charge while blind.
@@ -379,7 +378,7 @@ class MotionTrackingTestCase(unittest.TestCase):
 
                 driver.refresh_handler = broken
                 with patch.object(hub_module, "_MOTION_TIMEOUT_S", 0.15):
-                    await hub.drive("forward", 1)
+                    await hub._drive("forward", 1)
                     motion = await self.wait_settled(hub)
                 self.assertIs(motion.get("settled"), False)
                 self.assertIs(motion.get("timeout"), True)
@@ -396,9 +395,9 @@ class MotionTrackingTestCase(unittest.TestCase):
             try:
                 await self.publish_pose(driver, x=0, y=0, state="docked")
                 driver.refresh_handler = self.pose_reader(driver, [(0, 0, 0)])
-                await hub.drive("forward", 1)
+                await hub._drive("forward", 1)
                 self.assertIsNotNone(hub.state["motion"])
-                await hub.drive("stop")
+                await hub.stop(Caller(id="test"))
                 self.assertIsNone(hub.state["motion"])
                 self.assertIn("stop_motion", driver.method_names())
             finally:
@@ -412,7 +411,7 @@ class MotionTrackingTestCase(unittest.TestCase):
             await hub.start()
             await self.publish_pose(driver, x=0, y=0, state="docked")
             driver.refresh_handler = self.pose_reader(driver, [(0, 0, 0)])
-            await hub.drive("forward", 1)
+            await hub._drive("forward", 1)
             self.assertIsNotNone(hub.state["motion"])
             await hub.close()
             self.assertIsNone(hub.state["motion"])

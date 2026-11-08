@@ -9,14 +9,16 @@ const $ = (id) => document.getElementById(id);
 const { fitMap, projectPoint, unprojectPoint, pointInBounds, roomAtPoint } = MapViewport;
 
 let socket = null;
+const callerId = crypto.randomUUID();
+let observation = null;
+let watchedAction = null;
 let retryMs = 800;
 let isDriver = false;
 let driverKnown = false;
 let pendingStep = true;
 let lastPosition = null;
 let lastState = null;
-// state.capabilities from the gateway, or null when it does not report one (an older
-// gateway, or a disconnected robot). Null means "assume the pre-capability UI".
+// Controls remain disabled until effective capabilities arrive.
 let capabilities = null;
 
 let mapScene = null;
@@ -33,7 +35,7 @@ let mapHover = null;  // {x, y, screenX, screenY, inBounds} — preview only
 // ---------------------------------------------------------------------------------
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  socket = new WebSocket(`${proto}://${location.host}/ws`);
+  socket = new WebSocket(`${proto}://${location.host}/ws?caller=${encodeURIComponent(callerId)}`);
 
   socket.onopen = () => {
     retryMs = 800;
@@ -50,33 +52,70 @@ function connect() {
     renderSchedulesPanel(lastState);
     renderMissionClocks();
     clearSelection();
-    release();
     setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 1.6, 8000);
   };
 
   socket.onmessage = (event) => {
     const msg = JSON.parse(event.data);
-    if (msg.type === "state") {
-      if (typeof msg.is_driver === "boolean") setDriver(msg.is_driver);
-      renderState(msg);
-    } else if (msg.type === "lease") {
-      setDriver(!!msg.is_driver);
+    if (msg.type === "observation") {
+      observation = msg;
+      setDriver(msg.control_owner === callerId);
+      renderState(msg.state);
     } else if (msg.type === "error") {
-      showBanner(msg.detail, "err");
-    } else if (msg.type === "reply") {
-      showBanner("reply: " + JSON.stringify(msg.reply).slice(0, 300), "info");
+      showBanner(msg.error.message, "err");
+    } else if (msg.type === "result") {
+      const result = msg.result;
+      if (result.owner !== undefined) setDriver(result.owner === callerId);
+      if (result.id && result.state) watchAction(result);
+      if (result.effect) showBanner(result.effect, "info");
     }
   };
 }
 
-function send(payload) {
+async function watchAction(action) {
+  watchedAction = action.id;
+  while (watchedAction === action.id) {
+    showBanner(`Action ${action.id}: ${action.state}${action.reason ? " — " + action.reason : ""}`, action.state === "unknown" || action.state === "failed" ? "warn" : "info");
+    if (!["accepted", "running", "stopping"].includes(action.state)) return;
+    try {
+      const response = await fetch(`/api/actions/${encodeURIComponent(action.id)}/wait?timeout_s=30`);
+      if (!response.ok) throw new Error("Action wait failed; inspect current state before retrying.");
+      action = await response.json();
+    } catch (error) {
+      showBanner(`Action ${action.id}: ${error.message}`, "warn");
+      return;
+    }
+  }
+}
+
+function send(method, params = {}) {
   if (!socket || socket.readyState !== WebSocket.OPEN) {
     showBanner("not connected", "err");
     return;
   }
-  socket.send(JSON.stringify(payload));
+  socket.send(JSON.stringify({id: crypto.randomUUID(), method, params}));
 }
+
+function submit(operation, args, preview = false) {
+  if (!observation) return showBanner("Wait for the current observation.", "err");
+  const request = {
+    request_id: crypto.randomUUID(),
+    expected_instance_id: observation.instance_id,
+    expected_connection_generation: observation.connection_generation,
+    operation, arguments: args,
+  };
+  if (["clean_at_point", "navigate_to", "clean_rooms"].includes(operation)) {
+    request.expected_map_revision = mapScene
+      ? {mid: mapScene.mid, frame_id: mapScene.frame_id, revision: mapScene.revision}
+      : null;
+  }
+  send(preview ? "preview" : "submit", request);
+}
+
+setInterval(() => {
+  if (isDriver && socket?.readyState === WebSocket.OPEN) send("heartbeat");
+}, 500);
 
 function setDriver(value) {
   // State frames carry is_driver every time; only react when the lease actually changes so a
@@ -85,7 +124,9 @@ function setDriver(value) {
   driverKnown = true;
   isDriver = value;
   applyDrivePad();
-  $("btn-panic").disabled = !value;
+  applyCapabilityControls();
+  $("btn-control").textContent = value ? "Release control" : "Take control";
+  $("btn-panic").disabled = false;
   updateTargetUi();
   updateChargeButton();
   if (!changed) return;
@@ -99,11 +140,7 @@ function setDriver(value) {
 // ---------------------------------------------------------------------------------
 // capabilities (state.capabilities) — what this robot can actually do
 // ---------------------------------------------------------------------------------
-/* The gateway describes the connected robot with a capability object. The UI uses it to
- * disable controls that this robot does not implement, instead of letting the command fail
- * (or, worse, be silently ignored). When the gateway reports no capabilities (an older
- * gateway, or a disconnected robot) every helper below returns the permissive answer, so
- * the pre-capability behaviour is kept exactly. */
+// Controls reflect the service capability policy.
 const WORK_MODE_LABELS = {
   vacuum: "vacuum only",
   mop: "mop only",
@@ -142,12 +179,12 @@ function driveActs() {
 function supportsDriveAct(act) {
   if (act === "stop") return true; // stopping is never optional
   const acts = driveActs();
-  return acts === null ? true : acts.includes(act);
+  return acts !== null && acts.includes(act);
 }
 
 function turnsAvailable() {
   const turn = turnCapabilities();
-  return turn === null ? true : turn.style !== "none";
+  return turn !== null && turn.style !== "none";
 }
 
 function cleanTypes() {
@@ -157,25 +194,25 @@ function cleanTypes() {
 
 function supportsCleanType(cleanType) {
   const types = cleanTypes();
-  return types === null ? true : types.includes(cleanType);
+  return types !== null && types.includes(cleanType);
 }
 
 function roomCountMax() {
   const cleaning = cleaningCapabilities();
   const max = cleaning && Number(cleaning.room_count_max);
-  return Number.isInteger(max) && max >= 1 ? max : 5;
+  return Number.isInteger(max) && max >= 1 ? max : 1;
 }
 
 function stationAvailable() {
   const caps = capabilityObject();
   const station = caps && caps.station;
-  if (!station || typeof station !== "object") return true;
+  if (!station || typeof station !== "object") return false;
   return station.available !== false;
 }
 
 function rawCommandsAvailable() {
   const caps = capabilityObject();
-  if (!caps || typeof caps.raw_commands !== "boolean") return true;
+  if (!caps || typeof caps.raw_commands !== "boolean") return false;
   return caps.raw_commands;
 }
 
@@ -187,12 +224,12 @@ function mapCapabilities() {
 
 function mapAvailable() {
   const map = mapCapabilities();
-  return map === null ? true : map.available !== false;
+  return map !== null && map.available === true;
 }
 
 /* Point mode cleans a mapPoint (the "spot" clean type); Room mode a freeClean. */
 function pointModeAvailable() {
-  return mapAvailable() && supportsCleanType("spot");
+  return mapAvailable() && capabilities?.point_cleaning === true;
 }
 
 function roomModeAvailable() {
@@ -249,7 +286,7 @@ function applyDrivePad() {
         why = 'this robot does not support "' + act + '"';
       }
     }
-    button.disabled = !isDriver || !capabilityOk;
+    button.disabled = act !== "stop" && (!isDriver || !capabilityOk);
     button.title = capabilityOk ? button.dataset.originalTitle : why;
   });
 }
@@ -307,16 +344,17 @@ function rebuildWorkModes() {
 }
 
 function applyCapabilityControls() {
-  const spotOk = supportsCleanType("spot");
+  const spotOk = capabilities?.point_cleaning === true;
   const roomsOk = supportsCleanType("rooms");
   const autoOk = supportsCleanType("auto");
-  gateControl("btn-goto", spotOk, "this robot cannot drive to a point (no spot cleaning)");
+  gateControl("btn-goto", spotOk && isDriver, "this robot cannot drive to a point (no spot cleaning)");
   gateControl("btn-here", spotOk, "this robot cannot drive to a point (no spot cleaning)");
-  gateControl("btn-rooms", roomsOk, 'this robot does not support "rooms" cleaning');
-  gateControl("btn-clean", autoOk, "this robot cannot start an automatic clean");
+  gateControl("btn-rooms", roomsOk && isDriver, 'this robot does not support "rooms" cleaning');
+  gateControl("btn-clean", autoOk && isDriver, "this robot cannot start an automatic clean");
 
+  gateControl("btn-mode", isDriver && (cleaningCapabilities()?.work_modes?.length ?? 0) > 0, "take control and select a supported mode");
   const rawOk = rawCommandsAvailable();
-  gateControl("btn-raw", rawOk, "this robot has no raw-command escape hatch");
+  gateControl("btn-raw", rawOk && isDriver, "this robot has no raw-command escape hatch");
   for (const id of ["raw-rcp", "raw-body"]) {
     const input = $(id);
     if (!input) continue;
@@ -349,26 +387,14 @@ function applyCapabilityControls() {
   }
 }
 
-/* The pulse gap is a capability of the robot (T90: 5.5 s) unless the gateway overrides it
- * with the legacy limits.pulse_gap_ms. The element is optional. */
-function applyPulseGap(state) {
-  const pulseGap = $("pulse-gap");
-  if (!pulseGap) return;
-  const drive = driveCapabilities();
-  const gap = drive && drive.pulse_gap_ms != null ? drive.pulse_gap_ms : state?.limits?.pulse_gap_ms;
-  if (gap != null && gap !== "") pulseGap.textContent = String(gap);
-}
-
-/* One place, called from renderState, that turns the gateway's capability object into the
- * set of controls the page offers. Disconnected or capability-less frames mean "no
- * information", not "nothing supported": the page keeps its pre-capability behaviour. */
+// Effective service capabilities determine the controls offered.
 function applyCapabilities(state) {
   capabilities = capabilitiesFromState(state);
   applyDrivePad();
   rebuildTurnSteps();
+  syncTurnLabels();
   rebuildWorkModes();
   applyCapabilityControls();
-  applyPulseGap(state);
   const modeOk = mapMode === "room" ? roomModeAvailable() : pointModeAvailable();
   if (!modeOk && (pointModeAvailable() || roomModeAvailable())) {
     mapMode = pointModeAvailable() ? "point" : "room";
@@ -390,8 +416,7 @@ function capabilitiesFromState(state) {
     : null;
 }
 
-/* "name · brand model" when the gateway reports identity; the old "name · class" when
- * it does not, so an older gateway still renders the same header. */
+// Display the configured driver identity.
 function deviceLabel(state) {
   const device = state?.device || {};
   if (!device.name) return "not connected";
@@ -401,8 +426,7 @@ function deviceLabel(state) {
   return model ? device.name + " · " + brand + " " + model : device.name + " · " + brand;
 }
 
-/* state.device.profile* — which model generation the brand resolved for this robot.
- * Absent on an older gateway: the row then shows a dash, with no warning. */
+// Profile selection is separate from hardware verification.
 function applyDeviceProfile(device) {
   const el = $("st-profile");
   if (!el) return;
@@ -532,7 +556,7 @@ function escapeAttr(s) { return escapeHtml(s); }
 // ---------------------------------------------------------------------------------
 // current activity (view-only)
 // ---------------------------------------------------------------------------------
-/* The gateway adds an "activity" key to every state frame and to GET /api/state (see
+/* The gateway adds an "activity" key to every state frame and to GET /api/observation (see
  * .tmp/activity-contract.md). This panel only reads it: no controls, no new requests, and
  * no dependency on being the driver — an observer tab sees exactly the same view. */
 const ACTIVITY_ROBOT_LABELS = {
@@ -956,7 +980,7 @@ function automationObject(state = lastState) {
 function capabilitiesFor(state) {
   const caps = state?.capabilities;
   if (caps && typeof caps === "object") return caps;
-  return capabilityObject();
+  return null;
 }
 
 /* "ok" | "unsupported" | "unknown" | "offline" — the contract's automation capability. */
@@ -964,7 +988,7 @@ function automationSupport(state = lastState) {
   const frame = state || lastState || {};
   if (!frame.connected) return "offline";
   const caps = capabilitiesFor(frame);
-  if (!caps) return "unknown"; // an older gateway: try the data, do not claim "unsupported"
+  if (!caps) return "unknown";
   const automation = caps.automation;
   if (automation == null || automation === false || typeof automation !== "object") {
     return "unsupported";
@@ -976,7 +1000,7 @@ function automationSupport(state = lastState) {
 
 function traceCapabilityAvailable(state = lastState) {
   const caps = capabilitiesFor(state || lastState || {});
-  if (!caps) return true; // unknown gateway: let the read-only endpoint answer
+  if (!caps) return false;
   const automation = caps.automation;
   if (!automation || typeof automation !== "object") return false;
   return automation.trace !== false;
@@ -1070,10 +1094,10 @@ function sortedSchedules(schedules) {
 
 // -- mission formatting -----------------------------------------------------------
 function sceneRoomName(roomId) {
-  const id = Number(roomId);
-  if (!Number.isFinite(id)) return null;
+  const id = roomId;
+  if (typeof id !== "string") return null;
   for (const room of mapScene?.rooms ?? []) {
-    if (Number(room.id) === id) return room.name || `room ${id}`;
+    if (room.id === id) return room.name || `room ${id}`;
   }
   return null;
 }
@@ -1082,7 +1106,7 @@ function missionRoomName(room) {
   if (!room || typeof room !== "object") return null;
   if (room.name) return String(room.name);
   const id = room.id ?? room.room_id;
-  if (id == null || !Number.isFinite(Number(id))) return null;
+  if (typeof id !== "string") return null;
   return sceneRoomName(id) || `room ${id}`;
 }
 
@@ -1177,7 +1201,7 @@ function missionRoomEntries(mission) {
   const executed = Array.isArray(mission?.executed_rooms) ? mission.executed_rooms : [];
   const currentId = mission?.current_room?.id ?? null;
   return executed.map((roomId) => {
-    const current = currentId != null && Number(currentId) === Number(roomId);
+    const current = currentId != null && currentId === roomId;
     return {
       id: roomId,
       name: (current ? mission?.current_room?.name : null) || sceneRoomName(roomId) || `room ${roomId}`,
@@ -1306,7 +1330,7 @@ function renderMissionPanel(frame) {
     progressEl.dataset.active = mission?.active === true ? "true" : "false";
     const progress = mission?.progress || {};
     progressEl.title = Number.isFinite(Number(progress.rooms_total))
-      ? `${Number(progress.rooms_done) || 0}/${Number(progress.rooms_total)} rooms`
+      ? `${Number(progress.rooms_done) || 0}/${Number(progress.rooms_total)} rooms — inferred from trace, not confirmed cleaning completion`
       : "no plan attributed — showing the executed room order";
   }
   drawMissionCurve(mission);
@@ -1337,9 +1361,6 @@ function renderMissionCurrentRoom(mission, state) {
   const element = $("mission-current-room");
   if (!element) return;
   const current = mission?.current_room;
-  // An explicitly null current_room is a fact (e.g. the robot parked outside every room at
-  // the end of a plan), not missing data: only fall back when the gateway omits the key.
-  const hasCurrentKey = !!mission && Object.prototype.hasOwnProperty.call(mission, "current_room");
   let name = null;
   let id = null;
   if (current && typeof current === "object") {
@@ -1347,14 +1368,6 @@ function renderMissionCurrentRoom(mission, state) {
     name = current.name || null;
     if (!name && id != null) name = sceneRoomName(id);
     if (!name && id != null) name = `room ${id}`;
-  }
-  if (!name && !hasCurrentKey) {
-    // older gateway: fall back to the latest executed room for a meaningful readout
-    const executed = Array.isArray(mission?.executed_rooms) ? mission.executed_rooms : [];
-    if (executed.length) {
-      id = executed[executed.length - 1];
-      name = sceneRoomName(id) || `room ${id}`;
-    }
   }
   if (name) {
     element.textContent = `current: ${name}${id != null ? ` (room ${id})` : ""}`;
@@ -1851,7 +1864,7 @@ function maybeLoadMap(state) {
     return;
   }
   const summary = state.map || {};
-  const stale = mapScene && summary.mid && mapScene.mid !== summary.mid;
+  const stale = mapScene && observation?.map && JSON.stringify({mid: mapScene.mid, frame_id: mapScene.frame_id, revision: mapScene.revision}) !== JSON.stringify(observation.map);
   if (stale && (mapTarget || roomTargets.length)) {
     clearSelection("Map changed — pick a new target or room.");
   }
@@ -1872,12 +1885,12 @@ async function loadMap(force = false) {
   try {
     const response = await fetch(`/api/map${force ? "?refresh=1" : ""}`, { cache: "no-store" });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok || !payload.map) {
-      throw new Error(payload.error || `map request failed (${response.status})`);
+    if (!response.ok || !payload.frame_id) {
+      throw new Error(payload.error?.message || `map request failed (${response.status})`);
     }
     if (!lastState?.connected) return;  // disconnected while the request was in flight
     const hadSelection = !!mapTarget || roomTargets.length > 0;
-    mapScene = payload.map;
+    mapScene = payload;
     mapHover = null;
     mapRetryAt = 0;
     // A reload can change the floorplan geometry or map id underneath a pending selection.
@@ -1947,22 +1960,13 @@ function mapPointAtEvent(event, geometry) {
   return { x: Math.round(x), y: Math.round(y), screenX, screenY };
 }
 
-function mapPointPayload(x, y) {
-  return { act: "start", content: { type: "mapPoint", value: `${x},${y}` } };
-}
-
-/* freeClean carries one "<count>,<room>" pair per room, separated by semicolons. */
-function roomCleanValue(count, roomIds) {
-  return roomIds.map((roomId) => `${count},${roomId}`).join(";");
-}
-
-function roomCleanPayload(count, roomIds) {
-  return { act: "start", content: { type: "freeClean", value: roomCleanValue(count, roomIds) } };
-}
+function mapPointPayload(x, y) { return {operation: "clean_at_point", arguments: {x, y}}; }
+function roomCleanValue(count, roomIds) { return roomIds.join(", "); }
+function roomCleanPayload(count, roomIds) { return {operation: "clean_rooms", arguments: {rooms: roomIds, count}}; }
 
 function roomIdOf(room) {
-  const id = Number(room?.room_id);
-  return Number.isInteger(id) ? id : null;
+  const id = room?.room_id;
+  return typeof id === "string" && id.length ? id : null;
 }
 
 function roomLabel(room) {
@@ -1974,7 +1978,7 @@ function roomLabel(room) {
 /* The robot does not care about tap order and a stable payload is easier to preview, so
  * selected rooms are displayed and sent in ascending room-id order. */
 function selectedRoomEntries() {
-  return [...roomTargets].sort((a, b) => (roomIdOf(a) ?? 0) - (roomIdOf(b) ?? 0));
+  return [...roomTargets].sort((a, b) => (roomIdOf(a) ?? "").localeCompare(roomIdOf(b) ?? ""));
 }
 
 function roomSelectionList(rooms) {
@@ -2032,7 +2036,7 @@ function updateChargeButton() {
   else if (!isDriver) button.title = "take control first (read-only view)";
   else if (!connected) button.title = "not connected";
   else if (atStation) button.title = "already at the charging station";
-  else button.title = 'send charge {"act":"go"} — return to the charging station';
+  else button.title = 'return to the charging station';
 }
 
 function updateMapModeUi() {
@@ -2135,7 +2139,7 @@ function updatePointUi() {
   bar.classList.toggle("dry", dryRun);
   $("map-confirm-title").textContent = dryRun ? "Dry run target" : "Confirm target";
   $("map-confirm-value").textContent = `mapPoint x=${mapTarget.x}, y=${mapTarget.y}`;
-  $("map-confirm-payload").textContent = `clean_V2 ${JSON.stringify(payload)}`;
+  $("map-confirm-payload").textContent = JSON.stringify(payload);
   $("map-confirm-warn").hidden = !!room;
   $("map-confirm-warn").textContent = room
     ? ""
@@ -2143,7 +2147,7 @@ function updatePointUi() {
   $("map-confirm-ro").hidden = isDriver;
   const inBounds = !!mapScene && pointInBounds(mapScene.bounds, mapTarget.x, mapTarget.y);
   $("btn-map-confirm").disabled = !isDriver || !inBounds || !lastState?.position;
-  $("btn-map-confirm").textContent = dryRun ? "Confirm — dry run (print only)" : "Confirm — send robot";
+  $("btn-map-confirm").textContent = dryRun ? "Confirm — validate preview" : "Confirm — send robot";
 }
 
 function updateRoomUi() {
@@ -2186,7 +2190,7 @@ function updateRoomUi() {
       : "Confirm room clean";
   $("map-confirm-value").textContent = line;
   $("map-confirm-payload").textContent = valid
-    ? `freeClean "${value}"\nclean_V2 ${JSON.stringify(payload)}`
+    ? JSON.stringify(payload)
     : "—";
 
   const warns = [];
@@ -2194,7 +2198,7 @@ function updateRoomUi() {
     warns.push("The robot has not reported its work mode. It applies its current mode; check the State panel before cleaning.");
   }
   if (roomIds.some((id) => id == null)) {
-    warns.push("A selected room polygon has no numeric room id — not selectable.");
+    warns.push("A selected room polygon has no room id — not selectable.");
   }
   if (count == null) warns.push("Count must be a whole number from 1 to " + roomCountMax() + ".");
   if (lastState?.driving != null) {
@@ -2215,7 +2219,7 @@ function updateRoomUi() {
   $("btn-map-confirm").disabled =
     !isDriver || !lastState?.connected || lastState?.driving != null || !valid;
   $("btn-map-confirm").textContent = dryRun
-    ? "Confirm — dry run (print only)"
+    ? "Confirm — validate preview"
     : rooms.length > 1
       ? `Confirm — clean ${rooms.length} rooms`
       : "Confirm — clean room";
@@ -2263,7 +2267,7 @@ function toggleRoomAtPoint(point) {
   }
   const roomId = roomIdOf(room);
   if (roomId == null) {
-    showBanner("This room polygon has no numeric room id — not selectable.", "err");
+    showBanner("This room polygon has no room id — not selectable.", "err");
     return;
   }
   mapTarget = null; // Room mode never draws the point marker/line
@@ -2307,11 +2311,8 @@ function confirmTarget() {
   const payload = mapPointPayload(x, y);
 
   if ($("map-dry-run").checked) {
-    const message =
-      `DRY RUN — would send ${line} (clean_V2 ${JSON.stringify(payload)}). The robot was NOT commanded.`;
-    console.info("[mapPoint dry run] " + line, JSON.stringify(payload));
-    showBanner(message, "warn");
-    return; // keep the target selected so dry-run can be switched off and sent for real
+    submit("clean_at_point", {x, y}, true);
+    return;
   }
   if (!isDriver) {
     showBanner("Read-only view — take control first.", "err");
@@ -2326,9 +2327,9 @@ function confirmTarget() {
     showBanner("not connected — nothing was sent", "err");
     return;
   }
-  send({ type: "goto", x, y });
+  submit("clean_at_point", {x, y});
   console.info("[mapPoint sent] " + line, JSON.stringify(payload));
-  showBanner(`Sent ${line} (value "${x},${y}") — the robot should move there.`, "info");
+  showBanner(`Submitted point cleaning at ${x}, ${y}.`, "info");
   clearSelection();
 }
 
@@ -2339,7 +2340,7 @@ function confirmRoom() {
   const count = roomCount();
   const workMode = currentWorkMode();
   if (roomIds.some((id) => id == null)) {
-    showBanner("A selected room polygon has no numeric room id — nothing was sent.", "err");
+    showBanner("A selected room polygon has no room id — nothing was sent.", "err");
     return;
   }
   if (count == null) {
@@ -2351,12 +2352,8 @@ function confirmRoom() {
   const line = roomSelectionLine(rooms, count, workMode);
 
   if ($("map-dry-run").checked) {
-    const message =
-      `DRY RUN — would send ${line}: freeClean "${value}" ` +
-      `(clean_V2 ${JSON.stringify(payload)}). The robot was NOT commanded.`;
-    console.info(`[freeClean dry run] ${line}: freeClean "${value}"`, JSON.stringify(payload));
-    showBanner(message, "warn");
-    return; // keep the rooms selected so dry-run can be switched off and sent for real
+    submit("clean_rooms", {rooms: roomIds, count}, true);
+    return;
   }
   if (!isDriver) {
     showBanner("Read-only view — take control first.", "err");
@@ -2375,9 +2372,9 @@ function confirmRoom() {
     showBanner("not connected — nothing was sent", "err");
     return;
   }
-  send({ type: "rooms", rooms: roomIds, count });
+  submit("clean_rooms", {rooms: roomIds, count});
   console.info(`[freeClean sent] ${line}: freeClean "${value}"`, JSON.stringify(payload));
-  showBanner(`Sent ${line} — freeClean "${value}" (clean_V2 ${JSON.stringify(payload)}).`, "info");
+  showBanner(`Submitted ${line}.`, "info");
   clearSelection();
 }
 
@@ -2689,11 +2686,11 @@ $("btn-charge").onclick = () => {
   if (!lastState?.connected) return showBanner("not connected", "err");
   const station = lastState?.station;
   if (mapTarget || roomTargets.length) clearSelection(); // returning must not leave rooms pending
-  send({ type: "charge" });
+  submit("return_to_station", {});
   const where = station
     ? ` — station x=${Math.round(station.x)}, y=${Math.round(station.y)}`
     : "";
-  showBanner(`Return-to-station command sent (charge {"act":"go"})${where}.`, "info");
+  showBanner(`Return-to-station submitted${where}.`, "info");
 };
 document.querySelectorAll("[data-map-mode]").forEach((button) => {
   button.onclick = () => setMapMode(button.dataset.mapMode);
@@ -2707,7 +2704,7 @@ $("btn-map-confirm").onclick = confirmSelection;
 $("btn-map-cancel").onclick = () =>
   clearSelection(mapMode === "room" ? "Room selection cleared." : "Target cleared.");
 $("btn-map-claim").onclick = () => {
-  send({ type: "claim" });
+  send("take_control", {takeover: true});
   showBanner("Requesting drive control…", "info");
 };
 // The count and mode picker live in Spot cleaning; keep the room preview honest when they
@@ -2723,15 +2720,12 @@ $("mode-select").addEventListener("change", updateTargetUi);
  * stops by itself. So a tap sends a fixed number of pulses — holding a button does not
  * mean "keep driving", and pretending otherwise would teach the wrong muscle memory. */
 function pulse(act) {
-  if (!isDriver) {
-    showBanner("Take control first (read-only view).", "err");
-    return;
-  }
   if (act === "stop") {
-    send({ type: "drive", act: "stop" });
+    send("stop");
     highlight(null);
     return;
   }
+  if (!isDriver) return showBanner("Take control first.", "err");
   if (!supportsDriveAct(act)) {
     showBanner('This robot does not support "' + act + "\".", "err");
     return;
@@ -2739,7 +2733,7 @@ function pulse(act) {
   const count = Math.max(1, Math.min(Number($("pulses").value) || 1, 10));
   pendingStep = true;
   highlight(act);
-  send({ type: "drive", act, pulses: count });
+  submit("move", {direction: act, pulses: count});
   setTimeout(() => highlight(null), 400);
 }
 
@@ -2754,12 +2748,12 @@ function turnBy(direction) {
   }
   pendingStep = true;
   highlight(direction === "left" ? "turnLeft" : "turnRight");
-  send({ type: "turn", direction, degrees: turnStep() });
+  submit("turn", {direction, degrees: turnStep()});
   setTimeout(() => highlight(null), 600);
 }
 
 function release() {
-  send({ type: "drive", act: "stop" });
+  send("stop");
   highlight(null);
 }
 
@@ -2802,7 +2796,7 @@ window.addEventListener("keydown", (e) => {
   }
   if (key === " ") {
     e.preventDefault();
-    send({ type: "stop" });
+    send("stop");
     highlight(null);
     return;
   }
@@ -2819,25 +2813,26 @@ window.addEventListener("keydown", (e) => {
 // ---------------------------------------------------------------------------------
 // buttons
 // ---------------------------------------------------------------------------------
-$("btn-connect").onclick = connect;
+$("btn-control").onclick = () => send(isDriver ? "release_control" : "take_control", isDriver ? {} : {takeover: true});
+$("btn-connect").onclick = () => send("connect");
 $("btn-disconnect").onclick = () => {
   clearSelection(); // a disconnected gateway must not leave a room/point armed
-  fetch("/api/disconnect", { method: "POST" }).catch(() => {});
+  send("disconnect");
 };
 $("btn-panic").onclick = () => {
-  release();
-  send({ type: "stop" });
+  highlight(null);
+  send("stop");
 };
 $("turn-step").onchange = syncTurnLabels;
-$("btn-mode").onclick = () => send({ type: "mode", mode: $("mode-select").value });
+$("btn-mode").onclick = () => submit("work_mode", {mode: $("mode-select").value});
 $("btn-goto").onclick = () => {
   const x = Number($("goto-x").value);
   const y = Number($("goto-y").value);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return showBanner("x and y must be numbers", "err");
-  send({ type: "goto", x, y });
+  submit("clean_at_point", {x, y});
 };
 $("btn-here").onclick = async () => {
-  const state = await fetch("/api/state").then((r) => r.json());
+  const state = await fetch("/api/observation").then((r) => r.json()).then((o) => { observation = o; return o.state; });
   if (!state.position) return showBanner("no position known yet", "err");
   $("goto-x").value = Math.round(state.position.x);
   $("goto-y").value = Math.round(state.position.y);
@@ -2845,13 +2840,11 @@ $("btn-here").onclick = async () => {
 $("btn-rooms").onclick = () => {
   const rooms = $("rooms-input").value
     .split(/[,;\s]+/)
-    .filter(Boolean)
-    .map(Number)
-    .filter((n) => Number.isInteger(n));
+    .filter(Boolean);
   if (!rooms.length) return showBanner("no room ids", "err");
-  send({ type: "rooms", rooms, count: Number($("rooms-count").value) || 1 });
+  submit("clean_rooms", {rooms, count: Number($("rooms-count").value) || 1});
 };
-$("btn-clean").onclick = () => send({ type: "clean" });
+$("btn-clean").onclick = () => submit("automatic_clean", {});
 $("btn-raw").onclick = () => {
   const rcp = $("raw-rcp").value.trim();
   if (!rcp) return showBanner("missing rcp name", "err");
@@ -2864,7 +2857,7 @@ $("btn-raw").onclick = () => {
       return showBanner("body is not valid JSON", "err");
     }
   }
-  send({ type: "raw", rcp, body });
+  submit("raw", {rcp, body});
 };
 
 syncTurnLabels();
@@ -2904,7 +2897,7 @@ setInterval(() => {
 
 // if the server already has a session, adopt it
 (async () => {
-  const state = await fetch("/api/state").then((r) => r.json()).catch(() => null);
+  const state = await fetch("/api/observation").then((r) => r.json()).then((o) => { observation = o; return o.state; }).catch(() => null);
   if (state?.connected) renderState(state);
   else if (state) {
     renderActivity(state); // render the offline header without a state frame

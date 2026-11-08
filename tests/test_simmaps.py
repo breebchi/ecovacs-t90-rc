@@ -20,7 +20,7 @@ class SimulatedRoomTests(unittest.TestCase):
     def test_room_rows_report_the_centres_the_simulator_uses(self) -> None:
         rooms = mapdata.decode_map_set(simmaps.map_set_reply()["body"]["data"]["subsets"])["rooms"]
         centres = {room["id"]: (room["center_x_mm"], room["center_y_mm"]) for room in rooms}
-        self.assertEqual(centres, simmaps.SIM_ROOM_CENTRES)
+        self.assertEqual(centres, {str(room): point for room, point in simmaps.SIM_ROOM_CENTRES.items()})
         self.assertEqual(simmaps.SIM_ROOM_CENTRES[1], (2000, 3000))
         self.assertEqual(simmaps.SIM_ROOM_CENTRES[2], (5800, 1700))
         self.assertEqual(simmaps.SIM_ROOM_CENTRES[3], (5800, 4400))

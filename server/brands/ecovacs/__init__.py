@@ -13,7 +13,7 @@ brand-neutral contracts in `server.robot`:
   generic scene shape.
 * :class:`.models.EcovacsModel` / :class:`.models.PROFILE_CATALOG` — the model family:
   the measured T90 generation plus the older (UNVERIFIED) `SpinLeft` dialect, matched by
-  device class/model or selected with `ROBOT_PROFILE` / `ECOVACS_PROFILE`.
+  device class/model or selected with `ROBOT_PROFILE`.
 
 Moving to a new Ecovacs generation is a new :class:`.models.EcovacsModel` and a
 `DeviceMatch` entry; moving to a new vendor is a sibling package under `server/brands/`, not

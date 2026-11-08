@@ -71,17 +71,20 @@ from support import (  # noqa: E402
 # capabilities: validation
 # --------------------------------------------------------------------------------------
 class MotionCapabilityValidationTests(unittest.TestCase):
-    def test_defaults_are_the_measured_t90_model(self) -> None:
+    def test_defaults_grant_no_motion_or_calibration(self) -> None:
         motion = MotionCapabilities()
-        self.assertEqual(motion.acts, frozenset(CANONICAL_DRIVE_ACTS))
-        self.assertEqual(motion.style, "pulse")
-        self.assertEqual(motion.pulse_gap_s, 5.5)
-        self.assertEqual(motion.min_interval_s, 0.25)
-        self.assertEqual(motion.turn_style, "hold")
-        self.assertEqual(motion.turn_rate_deg_s, 51.4)
-        self.assertEqual(motion.turn_steps_deg, (15.0, 30.0, 45.0, 90.0, 180.0))
-        self.assertEqual(motion.turn_min_hold_s, 0.06)
-        self.assertEqual(motion.turn_max_degrees, 360.0)
+        self.assertEqual(motion.acts, frozenset())
+        self.assertEqual(motion.turn_style, "none")
+        self.assertIsNone(motion.turn_rate_deg_s)
+        self.assertEqual(motion.turn_steps_deg, ())
+        self.assertEqual(motion.pulse_gap_s, 0)
+
+    def test_calibration_must_be_finite(self) -> None:
+        for value in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                MotionCapabilities(pulse_gap_s=value)
+            with self.assertRaises(ValueError):
+                MotionCapabilities(turn_style="hold", turn_rate_deg_s=value)
 
     def test_unknown_act_is_rejected(self) -> None:
         with self.assertRaises(ValueError) as context:
@@ -129,9 +132,9 @@ class MotionCapabilityValidationTests(unittest.TestCase):
 class CleaningCapabilityValidationTests(unittest.TestCase):
     def test_defaults(self) -> None:
         cleaning = CleaningCapabilities()
-        self.assertEqual(cleaning.work_modes, frozenset(CANONICAL_WORK_MODES))
-        self.assertEqual(cleaning.clean_types, frozenset(CANONICAL_CLEAN_TYPES))
-        self.assertEqual(cleaning.room_count_max, 5)
+        self.assertEqual(cleaning.work_modes, frozenset())
+        self.assertEqual(cleaning.clean_types, frozenset())
+        self.assertEqual(cleaning.room_count_max, 1)
 
     def test_unknown_work_mode_is_rejected(self) -> None:
         with self.assertRaises(ValueError) as context:
@@ -159,9 +162,9 @@ class CleaningCapabilityValidationTests(unittest.TestCase):
 class MapCapabilityValidationTests(unittest.TestCase):
     def test_defaults(self) -> None:
         caps = MapCapabilities()
-        self.assertTrue(caps.available)
+        self.assertFalse(caps.available)
         self.assertEqual(caps.units, "mm")
-        self.assertTrue(caps.rooms)
+        self.assertFalse(caps.rooms)
 
     def test_unknown_unit_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -178,9 +181,9 @@ class CapabilityDictShapeTests(unittest.TestCase):
     def test_top_level_keys_are_stable(self) -> None:
         self.assertEqual(
             set(self.payload),
-            {"drive", "cleaning", "station", "map", "automation", "raw_commands"},
+            {"drive", "cleaning", "station", "map", "automation", "raw_commands", "pose", "point_cleaning", "point_navigation", "stop_motion", "stop_cleaning_effect"},
         )
-        self.assertIs(self.payload["raw_commands"], True)
+        self.assertIs(self.payload["raw_commands"], False)
 
     def test_automation_shape_defaults_to_absent(self) -> None:
         # A brand must opt in to the read-only automation features explicitly.
@@ -201,23 +204,23 @@ class CapabilityDictShapeTests(unittest.TestCase):
         self.assertEqual(
             set(drive), {"acts", "style", "pulse_gap_ms", "min_interval_ms", "turn"}
         )
-        self.assertEqual(drive["acts"], sorted(CANONICAL_DRIVE_ACTS))
+        self.assertEqual(drive["acts"], [])
         self.assertEqual(drive["acts"], sorted(drive["acts"]))  # explicitly ordered
-        self.assertEqual(drive["pulse_gap_ms"], 5500)
-        self.assertEqual(drive["min_interval_ms"], 250)
+        self.assertEqual(drive["pulse_gap_ms"], 0)
+        self.assertEqual(drive["min_interval_ms"], 0)
         self.assertEqual(
             set(drive["turn"]), {"style", "rate_deg_s", "steps_deg"}
         )
-        self.assertEqual(drive["turn"]["style"], "hold")
-        self.assertEqual(drive["turn"]["rate_deg_s"], 51.4)
-        self.assertEqual(drive["turn"]["steps_deg"], [15.0, 30.0, 45.0, 90.0, 180.0])
+        self.assertEqual(drive["turn"]["style"], "none")
+        self.assertEqual(drive["turn"]["rate_deg_s"], None)
+        self.assertEqual(drive["turn"]["steps_deg"], [])
 
     def test_cleaning_shape_follows_canonical_order(self) -> None:
         cleaning = self.payload["cleaning"]
         self.assertEqual(set(cleaning), {"work_modes", "clean_types", "room_count_max"})
-        self.assertEqual(cleaning["work_modes"], list(CANONICAL_WORK_MODES))
-        self.assertEqual(cleaning["clean_types"], list(CANONICAL_CLEAN_TYPES))
-        self.assertEqual(cleaning["room_count_max"], 5)
+        self.assertEqual(cleaning["work_modes"], [])
+        self.assertEqual(cleaning["clean_types"], [])
+        self.assertEqual(cleaning["room_count_max"], 1)
 
     def test_cleaning_subset_keeps_canonical_order(self) -> None:
         payload = CleaningCapabilities(
@@ -228,14 +231,31 @@ class CapabilityDictShapeTests(unittest.TestCase):
         self.assertEqual(payload["clean_types"], ["auto", "rooms"])
 
     def test_station_and_map_shape(self) -> None:
-        self.assertEqual(self.payload["station"], {"available": True})
+        self.assertEqual(self.payload["station"], {"available": False})
         self.assertEqual(
-            self.payload["map"], {"available": True, "units": "mm", "rooms": True}
+            self.payload["map"], {"available": False, "units": "mm", "rooms": False}
         )
 
     def test_payload_is_json_serializable_and_stable(self) -> None:
         json.dumps(self.payload)
         self.assertEqual(self.payload, RobotCapabilities().as_dict())
+
+    def test_reduced_profile_has_no_assumed_sensors_or_point_effects(self) -> None:
+        caps = RobotCapabilities(cleaning=CleaningCapabilities(clean_types=frozenset({"auto"})))
+        self.assertFalse(caps.pose)
+        self.assertFalse(caps.map.available)
+        self.assertFalse(caps.station.available)
+        self.assertFalse(caps.point_cleaning)
+        self.assertFalse(caps.point_navigation)
+        self.assertFalse(caps.stop_motion)
+        self.assertEqual(caps.stop_cleaning_effect, "none")
+
+    def test_point_navigation_and_cleaning_are_independent(self) -> None:
+        caps = RobotCapabilities(map=MapCapabilities(available=True), point_navigation=True)
+        self.assertTrue(caps.point_navigation)
+        self.assertFalse(caps.point_cleaning)
+        with self.assertRaises(ValueError):
+            RobotCapabilities(point_cleaning=True)
 
     def test_supports_helpers_delegate(self) -> None:
         caps = RobotCapabilities(
@@ -253,33 +273,33 @@ class CapabilityDictShapeTests(unittest.TestCase):
 # --------------------------------------------------------------------------------------
 class TurnHoldTests(unittest.TestCase):
     def test_known_angles_at_an_explicit_rate(self) -> None:
-        motion = MotionCapabilities(turn_rate_deg_s=50.0)
+        motion = MotionCapabilities(turn_style="hold", turn_min_hold_s=0.06, turn_rate_deg_s=50.0)
         self.assertAlmostEqual(motion.turn_hold_s(45), 0.9)
         self.assertAlmostEqual(motion.turn_hold_s(90), 1.8)
         self.assertAlmostEqual(motion.turn_hold_s(180), 3.6)
 
     def test_default_rate(self) -> None:
-        motion = MotionCapabilities()
+        motion = MotionCapabilities(turn_style="hold", turn_rate_deg_s=51.4)
         self.assertAlmostEqual(motion.turn_hold_s(45), 45 / 51.4)
 
     def test_zero_degrees_becomes_the_minimum_hold(self) -> None:
-        motion = MotionCapabilities(turn_rate_deg_s=50.0)
+        motion = MotionCapabilities(turn_style="hold", turn_min_hold_s=0.06, turn_rate_deg_s=50.0)
         self.assertEqual(motion.turn_hold_s(0), 0.06)
         self.assertEqual(motion.turn_hold_s(0.01), 0.06)
 
     def test_clamped_to_one_revolution(self) -> None:
-        motion = MotionCapabilities(turn_rate_deg_s=50.0)
+        motion = MotionCapabilities(turn_style="hold", turn_min_hold_s=0.06, turn_rate_deg_s=50.0)
         self.assertAlmostEqual(motion.turn_hold_s(900), 360 / 50)
         self.assertAlmostEqual(motion.turn_hold_s(360), 360 / 50)
 
     def test_negative_angle_is_a_magnitude(self) -> None:
-        motion = MotionCapabilities(turn_rate_deg_s=50.0)
+        motion = MotionCapabilities(turn_style="hold", turn_min_hold_s=0.06, turn_rate_deg_s=50.0)
         self.assertAlmostEqual(motion.turn_hold_s(-45), 0.9)
 
     def test_custom_clamps(self) -> None:
-        motion = MotionCapabilities(turn_rate_deg_s=50.0, turn_min_hold_s=0.2)
+        motion = MotionCapabilities(turn_style="hold", turn_rate_deg_s=50.0, turn_min_hold_s=0.2)
         self.assertEqual(motion.turn_hold_s(1), 0.2)
-        narrow = MotionCapabilities(turn_rate_deg_s=50.0, turn_max_degrees=90.0)
+        narrow = MotionCapabilities(turn_style="hold", turn_min_hold_s=0.06, turn_rate_deg_s=50.0, turn_max_degrees=90.0)
         self.assertAlmostEqual(narrow.turn_hold_s(900), 90 / 50)
 
     def test_instant_always_returns_zero(self) -> None:
@@ -299,12 +319,11 @@ class TurnHoldTests(unittest.TestCase):
 # command results
 # --------------------------------------------------------------------------------------
 class CommandResultTests(unittest.TestCase):
-    def test_ok_codes(self) -> None:
-        self.assertTrue(CommandResult("move", code=0).ok)
-        self.assertTrue(CommandResult("move", code=None).ok)
-        self.assertFalse(CommandResult("move", code=20004).ok)
-        self.assertFalse(CommandResult("move", code=1).ok)
-        self.assertTrue(CommandResult("move").ok)  # no code at all
+    def test_normalized_acknowledgement_is_independent_of_native_code(self) -> None:
+        self.assertTrue(CommandResult("move", acknowledgement="accepted", code=200).ok)
+        self.assertFalse(CommandResult("move", acknowledgement="rejected", code=0).ok)
+        self.assertFalse(CommandResult("move", code=0).ok)
+        self.assertFalse(CommandResult("move").ok)
 
     def test_log_entry_keeps_the_wire_shape(self) -> None:
         body = {"act": "turnLeft", "a": 178}
@@ -616,7 +635,8 @@ class ProtocolConformanceTests(unittest.TestCase):
             "begin_turn",
             "end_turn",
             "go_home",
-            "go_to_point",
+            "clean_at_point",
+            "navigate_to_point",
             "clean_rooms",
             "start_clean",
             "stop_cleaning",
@@ -699,124 +719,69 @@ class SettingsEnvTests(unittest.TestCase):
         with patch.dict(os.environ, env or {}, clear=True):
             return Settings()
 
-    def test_brand_defaults_to_ecovacs(self) -> None:
-        self.assertEqual(self.settings().brand, "ecovacs")
-        self.assertEqual(self.settings({"ECOVACS_BRAND": "Other"}).brand, "other")
-        self.assertEqual(self.settings({"ROBOT_BRAND": "  Hub  "}).brand, "hub")
-
-    def test_robot_brand_wins_over_legacy(self) -> None:
-        settings = self.settings(
-            {"ROBOT_BRAND": "modern", "ECOVACS_BRAND": "legacy"}
-        )
-        self.assertEqual(settings.brand, "modern")
-
-    def test_watchdog_robot_wins_over_legacy(self) -> None:
-        settings = self.settings(
-            {"ROBOT_WATCHDOG_MS": "2000", "ECOVACS_WATCHDOG_MS": "9000"}
-        )
-        self.assertEqual(settings.watchdog_s, 2.0)
-
-    def test_watchdog_legacy_fallback_and_default(self) -> None:
-        self.assertEqual(self.settings({"ECOVACS_WATCHDOG_MS": "3000"}).watchdog_s, 3.0)
-        self.assertEqual(self.settings().watchdog_s, 1.5)
-        # an empty primary variable falls back to the legacy name
-        self.assertEqual(
-            self.settings(
-                {"ROBOT_WATCHDOG_MS": "", "ECOVACS_WATCHDOG_MS": "4000"}
-            ).watchdog_s,
-            4.0,
-        )
-
-    def test_watchdog_malformed_primary_uses_the_default(self) -> None:
-        settings = self.settings(
-            {"ROBOT_WATCHDOG_MS": "not-a-number", "ECOVACS_WATCHDOG_MS": "9000"}
-        )
+    def test_defaults(self) -> None:
+        settings = self.settings()
+        self.assertEqual(settings.brand, "ecovacs")
         self.assertEqual(settings.watchdog_s, 1.5)
-
-    def test_min_move_interval(self) -> None:
-        self.assertEqual(self.settings().min_move_interval_s, 0.25)
-        self.assertEqual(
-            self.settings({"ROBOT_MIN_MOVE_INTERVAL_MS": "500"}).min_move_interval_s, 0.5
-        )
-        self.assertEqual(
-            self.settings({"ECOVACS_MIN_MOVE_INTERVAL_MS": "100"}).min_move_interval_s, 0.1
-        )
-
-    def test_simulate_flag_precedence_and_parsing(self) -> None:
-        self.assertFalse(self.settings().simulate)
-        for value in ("1", "true", "TRUE", "yes", "on"):
-            with self.subTest(value=value):
-                self.assertTrue(self.settings({"ROBOT_SIMULATE": value}).simulate)
-        for value in ("0", "false", "no", "off", "junk"):
-            with self.subTest(value=value):
-                self.assertFalse(self.settings({"ROBOT_SIMULATE": value}).simulate)
-        self.assertTrue(
-            self.settings({"ECOVACS_SIMULATE": "true"}).simulate,
-            "the legacy name is still honoured",
-        )
-        self.assertFalse(
-            self.settings(
-                {"ROBOT_SIMULATE": "0", "ECOVACS_SIMULATE": "1"}
-            ).simulate,
-            "an explicit ROBOT_SIMULATE=0 must win over the legacy 1",
-        )
-        self.assertTrue(
-            self.settings(
-                {"ROBOT_SIMULATE": "", "ECOVACS_SIMULATE": "1"}
-            ).simulate
-        )
-
-    def test_pulse_gap_override_vs_fallback(self) -> None:
-        self.assertIsNone(self.settings().pulse_gap_s)
-        self.assertEqual(self.settings().effective_pulse_gap_s(5.5), 5.5)
-        self.assertEqual(self.settings().effective_pulse_gap_s(2.0), 2.0)
-
-        override = self.settings({"ROBOT_PULSE_GAP_MS": "7000"})
-        self.assertEqual(override.pulse_gap_s, 7.0)
-        self.assertEqual(override.effective_pulse_gap_s(5.5), 7.0)
-
-        legacy = self.settings({"ECOVACS_PULSE_GAP_MS": "5500"})
-        self.assertEqual(legacy.pulse_gap_s, 5.5)
-        self.assertEqual(
-            self.settings(
-                {"ROBOT_PULSE_GAP_MS": "3000", "ECOVACS_PULSE_GAP_MS": "7000"}
-            ).pulse_gap_s,
-            3.0,
-        )
-
-    def test_zero_pulse_gap_is_an_explicit_override(self) -> None:
-        settings = self.settings({"ROBOT_PULSE_GAP_MS": "0"})
-        self.assertEqual(settings.pulse_gap_s, 0.0)
-        self.assertEqual(settings.effective_pulse_gap_s(5.5), 0.0)
-
-    def test_malformed_pulse_gap_falls_back_to_the_capability(self) -> None:
-        settings = self.settings({"ROBOT_PULSE_GAP_MS": "soon"})
+        self.assertEqual(settings.min_move_interval_s, 0.25)
+        self.assertEqual(settings.map_cache_dir, Path(".cache/maps"))
+        self.assertFalse(settings.simulate)
         self.assertIsNone(settings.pulse_gap_s)
-        self.assertEqual(settings.effective_pulse_gap_s(5.5), 5.5)
 
-    def test_map_cache_dir(self) -> None:
-        self.assertEqual(self.settings().map_cache_dir, Path(".cache/maps"))
-        self.assertEqual(
-            self.settings({"ROBOT_MAP_CACHE_DIR": "/tmp/maps"}).map_cache_dir,
-            Path("/tmp/maps"),
-        )
-        self.assertEqual(
-            self.settings({"ECOVACS_MAP_CACHE_DIR": "/tmp/legacy"}).map_cache_dir,
-            Path("/tmp/legacy"),
-        )
+    def test_only_robot_gateway_configuration_is_used(self) -> None:
+        settings = self.settings({"ECOVACS_BRAND": "other", "ECOVACS_WATCHDOG_MS": "9000",
+            "ECOVACS_MIN_MOVE_INTERVAL_MS": "100", "ECOVACS_SIMULATE": "1",
+            "ECOVACS_PULSE_GAP_MS": "5500", "ECOVACS_MAP_CACHE_DIR": "/tmp/legacy",
+            "ECOVACS_PROFILE": "legacy", "ECOVACS_DEVICE": "old-device"})
+        self.assertEqual(settings, self.settings())
 
-    def test_profile_selection_env(self) -> None:
-        self.assertEqual(self.settings().profile, "")
-        # The value is stripped but its case is kept: ids are defined by the brand catalog.
-        self.assertEqual(self.settings({"ROBOT_PROFILE": " T90 "}).profile, "T90")
-        # Settings is brand-neutral: the legacy ECOVACS_PROFILE alias belongs to the brand.
-        self.assertEqual(self.settings({"ECOVACS_PROFILE": "legacy"}).profile, "")
-
-    def test_device_selection_env(self) -> None:
-        self.assertIsNone(self.settings().device)
-        self.assertEqual(self.settings({"ROBOT_DEVICE": "did-1"}).device, "did-1")
+    def test_brand_profile_and_device_selectors(self) -> None:
+        settings = self.settings({"ROBOT_BRAND": "  Hub  ", "ROBOT_PROFILE": " T90 ",
+                                  "ROBOT_DEVICE": "did-1"})
+        self.assertEqual((settings.brand, settings.profile, settings.device), ("hub", "T90", "did-1"))
         self.assertIsNone(self.settings({"ROBOT_DEVICE": ""}).device)
-        self.assertIsNone(self.settings({"ECOVACS_DEVICE": "did-2"}).device)
+
+    def test_timing_environment_units(self) -> None:
+        settings = self.settings({"ROBOT_WATCHDOG_MS": "2000", "ROBOT_MIN_MOVE_INTERVAL_MS": "500",
+                                  "ROBOT_PULSE_GAP_MS": "7000"})
+        self.assertEqual(settings.watchdog_s, 2)
+        self.assertEqual(settings.min_move_interval_s, 0.5)
+        self.assertEqual(settings.pulse_gap_s, 7)
+        self.assertEqual(settings.effective_pulse_gap_s(5.5), 7)
+        self.assertEqual(self.settings().effective_pulse_gap_s(5.5), 5.5)
+        self.assertEqual(self.settings({"ROBOT_PULSE_GAP_MS": "0"}).effective_pulse_gap_s(5.5), 0)
+
+    def test_malformed_and_nonfinite_timings_raise(self) -> None:
+        for name in ("ROBOT_WATCHDOG_MS", "ROBOT_MIN_MOVE_INTERVAL_MS", "ROBOT_PULSE_GAP_MS"):
+            for value in ("soon", "nan", "inf", "-1"):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    self.settings({name: value})
+        with self.assertRaises(ValueError):
+            self.settings({"ROBOT_WATCHDOG_MS": "0"})
+
+    def test_constructor_timing_validation(self) -> None:
+        for name in ("watchdog_s", "freshness_s", "min_move_interval_s", "pulse_gap_s"):
+            for value in (float("nan"), float("inf"), -1):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    Settings(**{name: value})
+        for name in ("watchdog_s", "freshness_s"):
+            with self.assertRaises(ValueError):
+                Settings(**{name: 0})
+
+    def test_boolean_configuration(self) -> None:
+        for name, attribute in (("ROBOT_SIMULATE", "simulate"), ("ROBOT_READ_ONLY", "read_only"),
+                                ("ROBOT_ALLOW_UNVERIFIED", "allow_unverified"), ("ROBOT_ALLOW_RAW", "allow_raw")):
+            for value in ("1", "true", "TRUE", "yes", "on"):
+                with self.subTest(name=name, value=value):
+                    self.assertTrue(getattr(self.settings({name: value}), attribute))
+            for value in ("0", "false", "no", "off"):
+                with self.subTest(name=name, value=value):
+                    self.assertFalse(getattr(self.settings({name: value}), attribute))
+            with self.assertRaises(ValueError):
+                self.settings({name: "junk"})
+
+    def test_map_cache_directory(self) -> None:
+        self.assertEqual(self.settings({"ROBOT_MAP_CACHE_DIR": "/tmp/maps"}).map_cache_dir, Path("/tmp/maps"))
 
     def test_settings_are_frozen(self) -> None:
         settings = self.settings()

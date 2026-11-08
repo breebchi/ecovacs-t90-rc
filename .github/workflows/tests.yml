@@ -1,0 +1,29 @@
+name: Tests
+on: [push, pull_request]
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: ./start.sh --setup-only
+      - run: .venv/bin/python -m unittest discover -s tests -p 'test_*.py'
+      - run: node --test tests/viewport.test.js
+      - name: Isolated HTTP and WebSocket simulator
+        shell: bash
+        run: |
+          ./start.sh --simulate --port 8790 > /tmp/robot-http.log 2>&1 &
+          simulator=$!
+          trap 'kill "$simulator" 2>/dev/null || true' EXIT
+          for attempt in {1..100}; do
+            if curl --fail --silent http://127.0.0.1:8790/api/observation > /dev/null; then break; fi
+            sleep 0.1
+          done
+          .venv/bin/python tests/smoke_test.py http://127.0.0.1:8790
+      - name: Isolated MCP simulator and stdio handshake
+        run: .venv/bin/python tests/mcp_smoke_test.py

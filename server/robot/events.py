@@ -54,13 +54,15 @@ class MapInfoEvent(RobotEvent):
     """The map the robot is currently using; the hub invalidates its cache when it changes."""
 
     mid: str | None = None
+    frame_id: str | None = None
+    revision: Any = None
     name: str = ""
     angle_deg: int = 0
 
 
 @dataclass(frozen=True)
 class RoomsEvent(RobotEvent):
-    rooms: tuple[int, ...] = ()
+    rooms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

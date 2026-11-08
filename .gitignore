@@ -12,3 +12,6 @@ nohup.out
 # Map dumps and the gateway's floorplan cache reveal the flat's layout. Keep them local.
 docs/map-raw/
 .cache/
+
+# Private experiment photos, annotations, measurements and generated reports.
+experiments/photo-zone-runs/

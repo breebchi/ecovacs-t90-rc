@@ -356,7 +356,7 @@ class SimulatedLink:
             ):
                 await self._emit(StateEvent(self._robot_state))
             await self._emit(StationEvent(self._station_state))
-            return {"ret": "ok", "body": {"code": 0, "msg": "ok"}}
+            return simmaps.work_state_reply(self._run_trigger, self._robot_state, self._station_state_name())
         if rcp == "getCachedMapInfo":
             return simmaps.cached_map_info_reply()
         if rcp == "getMapInfo_V2":

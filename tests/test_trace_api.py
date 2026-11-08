@@ -29,6 +29,7 @@ os.environ.clear()
 os.environ.update(_ENV_SNAPSHOT)
 logging.getLogger().setLevel(logging.WARNING)
 
+from server.contracts import ServiceError
 from server.config import Settings  # noqa: E402
 from server.hub import RobotHub  # noqa: E402
 from server.robot import (  # noqa: E402
@@ -65,12 +66,9 @@ class TraceRouteTests(unittest.TestCase):
         main.holder.hub = self._previous_hub
 
     def test_disconnected_gateway_answers_503_with_empty_points(self) -> None:
-        response = asyncio.run(main.api_trace(refresh=False))
-        self.assertEqual(response.status_code, 503)
-        body = _body(response)
-        self.assertEqual(body["points"], [])
-        self.assertEqual(body["total"], 0)
-        self.assertIn("not connected", body["error"])
+        with self.assertRaises(ServiceError) as context:
+            asyncio.run(main.api_trace(refresh=False))
+        self.assertEqual(context.exception.code, "unavailable")
 
     def test_supported_robot_serves_the_cached_trace(self) -> None:
         async def scenario() -> None:
@@ -84,8 +82,7 @@ class TraceRouteTests(unittest.TestCase):
             main.holder.hub = hub
             try:
                 response = await main.api_trace(refresh=False)
-                self.assertEqual(response.status_code, 200)
-                body = _body(response)
+                body = response
                 self.assertEqual(body["clean_id"], "c1")
                 self.assertEqual(body["mid"], "fake-map")
                 self.assertEqual(body["total"], 3)
@@ -112,12 +109,12 @@ class TraceRouteTests(unittest.TestCase):
             await hub.start()
             main.holder.hub = hub
             try:
-                first = _body(await main.api_trace(refresh=False))
+                first = (await main.api_trace(refresh=False))
                 self.assertEqual(first["total"], 2)
                 driver.mission = MissionReadout(trigger="app", trace=_trace(4, clean_id="c2"))
-                cached = _body(await main.api_trace(refresh=False))
+                cached = (await main.api_trace(refresh=False))
                 self.assertEqual(cached["total"], 2, "a plain GET must not read the robot")
-                refreshed = _body(await main.api_trace(refresh=True))
+                refreshed = (await main.api_trace(refresh=True))
                 self.assertEqual(refreshed["total"], 4)
                 self.assertEqual(refreshed["clean_id"], "c2")
                 self.assertIsNone(driver.mission_previous_traces[-1])
@@ -134,11 +131,9 @@ class TraceRouteTests(unittest.TestCase):
             await hub.start()
             main.holder.hub = hub
             try:
-                response = await main.api_trace(refresh=False)
-                self.assertEqual(response.status_code, 409)
-                body = _body(response)
-                self.assertEqual(body["points"], [])
-                self.assertEqual(body["error"], "not supported by this robot")
+                with self.assertRaises(ServiceError) as context:
+                    await main.api_trace(refresh=False)
+                self.assertEqual(context.exception.code, "unsupported")
             finally:
                 main.holder.hub = self._previous_hub
                 await hub.close()

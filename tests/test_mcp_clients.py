@@ -452,7 +452,7 @@ class StatusAndVerifyTests(unittest.TestCase):
                 code = mcp.cmd_status(self.cfg, as_json=True)
         self.assertEqual(code, 0)
         payload = json.loads(out.getvalue())
-        self.assertEqual(payload["tools"], 14)
+        self.assertEqual(payload["tools"], len(mcp.TOOL_NAMES))
         self.assertEqual(payload["server"], "ecovacs-robot")
         self.assertTrue(payload["python"].endswith("python"))
         self.assertEqual(len(payload["clients"]), len(mcp.CLIENTS))

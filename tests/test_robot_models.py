@@ -149,7 +149,7 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(profile.match, DeviceMatch())
         self.assertIsNone(profile.capabilities)
         self.assertEqual(profile.protocol, "")
-        self.assertTrue(profile.verified)
+        self.assertFalse(profile.verified)
         self.assertEqual(profile.note, "")
 
     def test_as_dict_shape(self) -> None:

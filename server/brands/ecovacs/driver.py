@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import replace
 from typing import Any, Sequence
 
@@ -132,17 +133,18 @@ class EcovacsDriver:
         self._events.attach(link)
         try:
             await link.start()
-        except Exception:
+            self._apply_connection(link)
+        except (Exception, asyncio.CancelledError):
             # A half-open MQTT session (bad credentials, verification required) must not
             # leak; the hub retries /api/connect on the next user action.
             self._events.detach()
+            self._map_provider = None
             try:
                 await link.stop()
             except Exception:  # noqa: BLE001 - the original start error is the useful one
                 _LOGGER.debug("link teardown after failed start failed", exc_info=True)
             raise
         self._started = True
-        self._apply_connection(link)
         _LOGGER.info(
             "ecovacs driver started (%s, model %s/%s%s%s)",
             "simulated" if link.simulated else "cloud",
@@ -190,6 +192,8 @@ class EcovacsDriver:
             )
         if isinstance(state_reply, BaseException):
             _LOGGER.debug("refresh_state getWorkState failed: %s", state_reply)
+        else:
+            await self._events.apply_work_state_reply(state_reply)
 
     # -- read-only automation / mission reads ----------------------------------------
     async def read_automation(self) -> AutomationSnapshot:
@@ -352,19 +356,28 @@ class EcovacsDriver:
         return await self._send("move", move_payload(self._model, act, heading))
 
     async def stop_motion(self) -> CommandResult:
-        return await self.move("stop")
+        self._require_capability(self._capabilities.stop_motion, "stopping motion")
+        return await self._send("move", move_payload(self._model, "stop"))
 
-    async def begin_turn(self, direction: str, *, heading: int | None = None) -> CommandResult:
+    async def begin_turn(self, direction: str, *, degrees: float, heading: int | None = None) -> CommandResult:
+        if not math.isfinite(degrees) or not 0 < degrees <= self._capabilities.motion.turn_max_degrees:
+            raise ValueError("turn angle must be finite and within the declared limit")
+        self._require_capability(self._capabilities.motion.turn_style != "none", "angle turns")
         # turn_act validates the direction and answers in canonical spelling.
         act = turn_act(direction)
         self._require_capability(
             act in self._model.drive_acts and self._capabilities.supports_drive(act),
             f"turning {direction}",
         )
-        return await self._send("move", move_payload(self._model, act, heading))
+        payload = move_payload(self._model, act, heading)
+        if self._capabilities.motion.turn_style == "instant":
+            payload["a"] = degrees
+        return await self._send("move", payload)
 
     async def end_turn(self) -> CommandResult:
-        return await self._send("move", move_payload(self._model, "stop"))
+        if self._capabilities.motion.turn_style == "instant":
+            return CommandResult(rcp="", message="exact-angle turns need no end command")
+        return await self.stop_motion()
 
     # -- navigation ------------------------------------------------------------------
     async def go_home(self) -> CommandResult:
@@ -374,19 +387,26 @@ class EcovacsDriver:
         )
         return await self._send("charge", {"act": "go"})
 
-    async def go_to_point(self, x: int, y: int) -> CommandResult:
+    async def clean_at_point(self, x: int, y: int) -> CommandResult:
         self._require_capability(
-            self._capabilities.map.available and self._capabilities.supports_clean_type("spot"),
-            "driving to a map point (goto)",
+            self._capabilities.point_cleaning,
+            "cleaning at a map point",
         )
         body = {"act": "start", "content": {"type": "mapPoint", "value": f"{x},{y}"}}
         return await self._send("clean_V2", body)
 
+    async def navigate_to_point(self, x: int, y: int) -> CommandResult:
+        raise UnsupportedCommand("this Ecovacs profile cannot navigate without cleaning")
+
     # -- cleaning --------------------------------------------------------------------
-    async def clean_rooms(self, rooms: Sequence[int], count: int = 1) -> CommandResult:
+    async def clean_rooms(self, rooms: Sequence[str], count: int = 1) -> CommandResult:
         self._require_capability(
             self._capabilities.supports_clean_type("rooms"), "cleaning selected rooms"
         )
+        if not rooms or any(not isinstance(room, str) or not room or any(char in room for char in ",;") for room in rooms):
+            raise ValueError("room IDs must be non-empty strings without wire delimiters")
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= self._capabilities.cleaning.room_count_max:
+            raise ValueError("room count exceeds the declared limit")
         # One count,room pair per room, exactly as the old hub sent it.
         value = ";".join(f"{count},{room}" for room in rooms)
         body = {"act": "start", "content": {"type": "freeClean", "value": value}}
@@ -431,7 +451,7 @@ class EcovacsDriver:
         return bool(self._settings.simulate)
 
     def _forced_profile_id(self) -> str:
-        """Operator-selected model id: ROBOT_PROFILE wins, ECOVACS_PROFILE is the alias."""
+        """Operator-selected model id from ROBOT_PROFILE or explicitly injected settings."""
         return str(getattr(self._settings, "profile", "") or "").strip() or str(
             self._ecovacs.profile or ""
         ).strip()
@@ -525,10 +545,13 @@ class EcovacsDriver:
             reply = await link.send(rcp, body)
         except Exception as exc:
             raise RobotCommandError(f"{rcp} failed: {type(exc).__name__}: {exc}") from exc
+        code = reply_code(reply)
+        acknowledgement = "unknown" if code is None else "accepted" if code == 0 else "rejected"
         return CommandResult(
             rcp=rcp,
             body=body,
-            code=reply_code(reply),
+            acknowledgement=acknowledgement,
+            code=code,
             message=reply_message(reply),
             reply=reply if isinstance(reply, dict) else {},
         )

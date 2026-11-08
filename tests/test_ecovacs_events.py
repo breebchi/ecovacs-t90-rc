@@ -233,7 +233,7 @@ class EventAdapterTests(unittest.TestCase):
                 ],
             )
         )
-        self.assertEqual(self.received, [RoomsEvent(rooms=(2, 1))])
+        self.assertEqual(self.received, [RoomsEvent(rooms=("2", "1"))])
 
     # -- stats / error / availability ------------------------------------------------
     def test_stats_keep_seconds_and_the_report_type(self) -> None:

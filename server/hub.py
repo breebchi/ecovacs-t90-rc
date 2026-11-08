@@ -27,10 +27,16 @@ import asyncio
 import logging
 import math
 import time
+import uuid
+import copy
+from contextvars import ContextVar
+from collections.abc import AsyncIterator
 from collections import deque
 from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
+from .contracts import (ActionRecord, ActionRequest, Caller, ControlRequest, ControlResult,
+                        Description, MapContext, Observation, Preview, Reading, ServiceError, StopResult)
 from .activity import AT_STATION_TOLERANCE_MM, ActivityTracker, robot_state_name
 from .config import Settings
 from .map_service import MapService, MapServiceError
@@ -61,6 +67,7 @@ from .robot import (
     UnsupportedCommand,
     WorkModeEvent,
     create_driver,
+    describe_brands,
 )
 
 _LOGGER = logging.getLogger("hub")
@@ -106,12 +113,32 @@ _MISSION_POLL_IDLE_S = 20.0
 
 #: Sentinel for "the mission tracker has not seen this map revision yet".
 _UNSET = object()
+# Child motion tasks inherit the action fence, checked immediately before native I/O.
+_ACTION_FENCE: ContextVar[tuple[str, int, int] | None] = ContextVar("action_fence", default=None)
 
 
 class RobotHub:
     """Owns the driver, the state cache and every safety rule."""
 
     def __init__(self, settings: Settings, driver: RobotDriver | None = None) -> None:
+        self.instance_id = str(uuid.uuid4())
+        self.connection_generation = 0
+        self._sequence = 0
+        self._receipts: dict[str, float] = {}
+        self._reading_values: dict[str, Any] = {}
+        self._owner: str | None = None
+        self._unreconciled = True
+        self._current_action: str | None = None
+        self._actions: dict[str, ActionRecord] = {}
+        self._primary_commands: set[str] = set()
+        self._continuation_failed: set[str] = set()
+        self._action_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._action_changed: dict[str, asyncio.Event] = {}
+        self._admission_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
+        self._dispatch_epoch = 0
+        self._stopping = 0
+        self._service_subscribers: set[asyncio.Queue[Observation]] = set()
         self.settings = settings
         self._driver = driver
         self._injected_driver = driver is not None
@@ -134,8 +161,8 @@ class RobotHub:
         }
         self._activity = ActivityTracker()
         self._log: deque[dict[str, Any]] = deque(maxlen=60)
-        self._subscribers: set[asyncio.Queue[Any]] = set()
         self._last_input = 0.0
+        self._last_heartbeat = 0.0
         self._watchdog: asyncio.Task[Any] | None = None
         self._pulses: asyncio.Task[Any] | None = None
         self._turn: asyncio.Task[Any] | None = None
@@ -172,6 +199,12 @@ class RobotHub:
 
     # -- lifecycle -----------------------------------------------------------------
     async def start(self) -> None:
+        if self._state.get("connected"):
+            return
+        self.connection_generation += 1
+        self._receipts.clear()
+        self._reading_values.clear()
+        self._unreconciled = True
         driver = self._driver
         if driver is None:
             driver = create_driver(self.settings)
@@ -232,6 +265,7 @@ class RobotHub:
             await self._broadcast()
             raise
         self._state["map"] = {
+            "frame_id": scene["frame_id"],
             "mid": scene["mid"],
             "name": scene["name"],
             "angle_deg": scene["angle_deg"],
@@ -251,9 +285,11 @@ class RobotHub:
         return scene
 
     def _subscribe_events(self, driver: RobotDriver) -> None:
+        generation = self.connection_generation
         def make(label: str) -> Callable[[Any], Awaitable[None]]:
             async def handler(event: Any) -> None:
-                await self._apply(label, event)
+                if generation == self.connection_generation and driver is self._driver:
+                    await self._apply(label, event)
 
             return handler
 
@@ -279,6 +315,8 @@ class RobotHub:
             name = robot_state_name(getattr(event, "state", event))
             self._state["state"] = name
             self._activity.set_robot_state(name)
+            if name in {"cleaning", "returning"} and self._current_action is None:
+                self._unreconciled = True
             if name == "cleaning" and previous != "cleaning":
                 # A scheduled run can change the plan: force one automation refresh, but
                 # only for this transition (not on every poll of the cleaning state).
@@ -302,15 +340,10 @@ class RobotHub:
                         "y": position.y,
                         "a": position.a,
                     }
-            # Keep the robot pose separate from the station; only fall back to the first
-            # entry for legacy events that carry no kind at all.
+            # Robot and station readings are independent canonical observations.
             deebot = next(
                 (p for p in positions if getattr(p, "kind", None) == ROBOT_KIND), None
             )
-            if deebot is None and positions and all(
-                getattr(p, "kind", None) is None for p in positions
-            ):
-                deebot = positions[0]
             if deebot is not None:
                 self._state["position"] = {"x": deebot.x, "y": deebot.y, "a": deebot.a}
             self._recompute_at_station()
@@ -322,10 +355,13 @@ class RobotHub:
                 scene = self._map_service.scene if self._map_service is not None else None
                 if (
                     scene is not None
-                    and scene.get("mid") != mid
+                    and (scene.get("mid") != mid
+                         or (getattr(event, "revision", None) is not None and scene.get("revision") != event.revision)
+                         or (getattr(event, "frame_id", None) is not None and scene.get("frame_id") != event.frame_id))
                     and self._map_service is not None
                 ):
                     self._map_service.invalidate()
+                    scene = None
                 try:
                     angle = int(getattr(event, "angle_deg", 0) or 0)
                 except (TypeError, ValueError):
@@ -345,6 +381,26 @@ class RobotHub:
             self._activity.set_error(event.code, event.description)
         elif label == "available":
             self._activity.set_available(event.available)
+        # Receipt time changes only when the corresponding driver event arrives.
+        if label == "position":
+            if any(getattr(p, "kind", None) == ROBOT_KIND for p in positions):
+                self._receipts["position"] = time.time()
+            if any(getattr(p, "kind", None) == CHARGER_KIND for p in positions):
+                self._receipts["station"] = time.time()
+        else:
+            self._receipts[label] = time.time()
+        if label == "station_state":
+            self._state["station_state"] = str(getattr(event, "state", event))
+        if label != "position":
+            if label == "stats":
+                value = {"area": event.area, "time_s": event.time_s, "type": event.type}
+            elif label == "error":
+                value = {"code": event.code, "description": event.description}
+            elif label == "available":
+                value = event.available
+            else:
+                value = self._state.get(label)
+            self._reading_values[label] = copy.deepcopy(value)
         self._sync_mission_inputs()
         await self._broadcast()
 
@@ -635,8 +691,15 @@ class RobotHub:
         # restart look like "the robot drove forward by itself". Startup and an idle shutdown
         # must therefore never command the robot. Capture the driving state before cancelling
         # the tasks that own it.
-        await self._stop_monitors()
         was_driving = self._state.get("driving")
+        motion = self._state.get("motion") or {}
+        was_driving = was_driving or (motion.get("active") and motion.get("kind") in {"move", "turn"})
+        self._invalidate_actions("connection closed")
+        self.connection_generation += 1
+        self._receipts.clear()
+        self._reading_values.clear()
+        self._unreconciled = True
+        await self._stop_monitors()
         self._cancel_pulses()
         self._cancel_turn()
         self._cancel_motion_tracking()
@@ -645,7 +708,7 @@ class RobotHub:
             self._watchdog = None
         driver = self._driver
         if driver is not None:
-            if was_driving is not None:
+            if was_driving:
                 try:
                     await self._send_stop()
                 except Exception:  # noqa: BLE001
@@ -688,37 +751,44 @@ class RobotHub:
             "log": list(self._log),
         }
 
-    def subscribe(self, queue: asyncio.Queue[Any]) -> Callable[[], None]:
-        self._subscribers.add(queue)
-
-        def unsubscribe() -> None:
-            self._subscribers.discard(queue)
-
-        return unsubscribe
+    async def subscribe(self) -> AsyncIterator[Observation]:
+        queue: asyncio.Queue[Observation] = asyncio.Queue(maxsize=1)
+        self._service_subscribers.add(queue)
+        try:
+            snapshot = await self.observe()
+            yield snapshot
+            while True:
+                deadlines = [reading.received_at + self.settings.freshness_s
+                             for reading in snapshot.readings.values()
+                             if reading.fresh and reading.received_at is not None]
+                timeout = max(.001, min(deadlines) - time.time()) if deadlines else None
+                try:
+                    await asyncio.wait_for(queue.get(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    self._sequence += 1
+                snapshot = await self.observe()
+                yield snapshot
+        finally:
+            self._service_subscribers.discard(queue)
 
     async def _broadcast(self) -> None:
-        if not self._subscribers:
-            return
-        payload = self.state
-        for queue in list(self._subscribers):
-            try:
-                queue.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
+        self._sequence += 1
+        if self._service_subscribers:
+            snapshot = await self.observe()
+            for queue in tuple(self._service_subscribers):
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(snapshot)
 
     # -- capabilities / limits -------------------------------------------------------
     def _build_limits(self, motion: MotionCapabilities) -> dict[str, Any]:
         """state.limits: settings policy merged with the brand's motion model."""
         pulse_gap_s = self.settings.effective_pulse_gap_s(motion.pulse_gap_s)
-        steps = motion.turn_steps_deg
-        # Legacy key: the UI's old single turn-step value. Keep the middle capability step.
-        middle_step = steps[len(steps) // 2] if steps else 45.0
         return {
             "watchdog_ms": int(self.settings.watchdog_s * 1000),
             "min_move_interval_ms": int(self.settings.min_move_interval_s * 1000),
             "pulse_gap_ms": int(round(pulse_gap_s * 1000)),
             "turn_rate_deg_s": motion.turn_rate_deg_s,
-            "turn_step_deg": middle_step,
         }
 
     def _require_driver(self) -> RobotDriver:
@@ -733,9 +803,14 @@ class RobotHub:
 
     # -- commands --------------------------------------------------------------------
     async def _command(
-        self, call: Callable[[], Awaitable[CommandResult]]
+        self, call: Callable[[], Awaitable[CommandResult]], *, context: bool = True
     ) -> CommandResult:
         """Run one driver command: time it, log the wire payload, surface errors."""
+        self._check_fence(context=context)
+        fence = _ACTION_FENCE.get()
+        if context and fence is not None:
+            await self._refresh_action_map(self._actions[fence[0]].request)
+            self._check_fence(context=context)
         self._command_epoch += 1
         started = time.monotonic()
         try:
@@ -746,6 +821,16 @@ class RobotHub:
             self._state["error"] = f"command failed: {type(exc).__name__}: {exc}"
             await self._broadcast()
             raise
+        fence = _ACTION_FENCE.get()
+        if fence and fence[0] in self._actions:
+            record = self._actions[fence[0]]
+            if record.id not in self._primary_commands:
+                self._primary_commands.add(record.id)
+                record.acknowledgement = result.acknowledgement
+            else:
+                record.observed_result.setdefault("continuation_acknowledgements", []).append(result.acknowledgement)
+                if not result.ok:
+                    self._continuation_failed.add(record.id)
         rtt_ms = (time.monotonic() - started) * 1000
         self._log.append(
             {"ts": time.time(), **result.as_log_entry(), "rtt_ms": round(rtt_ms)}
@@ -757,7 +842,7 @@ class RobotHub:
         await self._broadcast()
         return result
 
-    async def send(self, rcp: str, body: Any = None) -> dict[str, Any]:
+    async def _send_raw(self, rcp: str, body: Any = None) -> dict[str, Any]:
         """Raw pass-through, used by the 'raw RCP' box in the UI.
 
         Returns the brand's raw reply mapping, exactly like /api/raw always has; the command
@@ -780,7 +865,7 @@ class RobotHub:
         self._activity.set_driving(act)
         self._sync_mission_inputs()
 
-    async def drive(self, act: str, pulses: int = 1) -> None:
+    async def _drive(self, act: str, pulses: int = 1) -> None:
         """Send one or more discrete move pulses. stop always wins, never throttled.
 
         A brand declares its motion model in capabilities: pulse robots need a gap between
@@ -795,14 +880,8 @@ class RobotHub:
                 f"(supported: {sorted(capabilities.motion.acts)})"
             )
         self._last_input = time.monotonic()
-        if act == "stop":
-            self._cancel_pulses()
-            self._cancel_turn()
-            self._cancel_motion_tracking()
-            self._set_driving(None)
-            await self._send_stop()
-            return
         self._cancel_pulses()
+        self._cancel_turn()
         count = max(1, min(int(pulses), 10))
         # Capture the epoch AFTER cancelling: the cancelled loop must not clear the overlay
         # of the sequence that replaced it (a same-act re-drive is a new sequence).
@@ -827,17 +906,27 @@ class RobotHub:
                 # Keep the watchdog quiet while a multi-pulse sequence is in flight.
                 self._last_input = time.monotonic()
                 try:
-                    await self._send_move(act)
+                    result = await self._send_move(act, epoch=epoch)
+                    if not result.ok:
+                        if self.capabilities.motion.style == "continuous" and result.acknowledgement == "unknown":
+                            await self._send_stop()
+                        return
                 except Exception:  # noqa: BLE001 - already surfaced in state.error by _command
                     _LOGGER.warning("move %s did not reach the robot", act, exc_info=True)
+                    if _ACTION_FENCE.get() is not None:
+                        raise
                     return
+            if self.capabilities.motion.style == "continuous":
+                await asyncio.sleep(self.settings.watchdog_s)
+                if epoch == self._motion_epoch:
+                    await self._send_stop()
         finally:
             # Only the sequence that still owns the overlay may clear it.
             if epoch == self._motion_epoch and self._state.get("driving") == act:
                 self._set_driving(None)
             await self._broadcast()
 
-    async def turn(self, direction: str, degrees: float) -> None:
+    async def _turn_angle(self, direction: str, degrees: float) -> None:
         """Rotate by approximately degrees.
 
         A hold-turn brand sends a bare turn and the hub interrupts it when the angle is
@@ -857,7 +946,11 @@ class RobotHub:
         # Await the start synchronously: an invalid direction or an unsupported turn is a
         # ValueError for the API instead of an exception lost in a background task.
         command_epoch = self._command_epoch
-        await self._command(lambda: driver.begin_turn(direction, heading=heading))
+        result = await self._command(lambda: driver.begin_turn(direction, degrees=degrees, heading=heading))
+        if not result.ok:
+            if result.acknowledgement == "unknown":
+                await self._send_stop()
+            return
         if epoch != self._motion_epoch or self._command_epoch != command_epoch + 1:
             return  # superseded while the turn command was in flight
         self._start_motion_tracking(
@@ -878,12 +971,16 @@ class RobotHub:
                 self._set_driving(None)
         # Reached only when the hold actually completed; a cancelled turn is stopped by
         # whoever cancelled it (drive('stop') / stop_everything() already send a stop).
+        if epoch != self._motion_epoch:
+            return
         driver = self._require_driver()
         result: CommandResult | None = None
         try:
-            result = await self._command(lambda: driver.end_turn())
+            result = await self._command(lambda: driver.end_turn(), context=False)
         except Exception:  # noqa: BLE001 - the hold already ended; keep the task quiet
             _LOGGER.warning("end_turn failed", exc_info=True)
+        if epoch != self._motion_epoch:
+            return
         if result is None or not result.ok:
             # The hold ended but its stop did not reach the robot. The overlay is already
             # cleared and the watchdog rightly exempts bounded sequences, so a robot whose
@@ -907,9 +1004,11 @@ class RobotHub:
             self._pulses.cancel()
         self._pulses = None
 
-    async def _send_move(self, act: str) -> CommandResult:
+    async def _send_move(self, act: str, *, epoch: int | None = None) -> CommandResult:
         driver = self._require_driver()
         async with self._lock:
+            if epoch is not None and epoch != self._motion_epoch:
+                raise asyncio.CancelledError
             position = self._state.get("position") or {}
             heading = position.get("a")
             return await self._command(lambda: driver.move(act, heading=heading))
@@ -918,16 +1017,16 @@ class RobotHub:
         """Stop motion now: the one command that is never throttled, even when idle."""
         driver = self._require_driver()
         async with self._lock:
-            return await self._command(lambda: driver.stop_motion())
+            return await self._command(lambda: driver.stop_motion(), context=False)
 
-    async def goto(self, x: int, y: int) -> None:
-        if not self.capabilities.cleaning.supports_clean_type("spot"):
+    async def _clean_at_point(self, x: int, y: int) -> None:
+        if not self.capabilities.point_cleaning:
             raise UnsupportedCommand(
                 "this robot does not support cleaning a point on the map"
             )
         self._last_input = time.monotonic()
         driver = self._require_driver()
-        await self._command(lambda: driver.go_to_point(x, y))
+        await self._command(lambda: driver.clean_at_point(x, y))
 
     async def _interrupt_motion(self) -> None:
         """Stop any local pulse/turn sequence before a new autonomous command.
@@ -957,7 +1056,7 @@ class RobotHub:
             except Exception:  # noqa: BLE001 - still try to send the real command
                 _LOGGER.warning("move/stop before autonomous command failed", exc_info=True)
 
-    async def return_to_station(self) -> None:
+    async def _return_to_station(self) -> None:
         """Send the robot back to its charging station."""
         if not self.capabilities.station.available:
             raise UnsupportedCommand("this robot has no charging station")
@@ -982,7 +1081,7 @@ class RobotHub:
             "return", grace_s=_RETURN_GRACE_S, timeout_s=_RETURN_TIMEOUT_S
         )
 
-    async def clean_rooms(self, rooms: list[int], count: int = 1) -> None:
+    async def _clean_rooms(self, rooms: list[str], count: int = 1) -> None:
         """Start a clean of one or more room ids, count times each.
 
         The robot applies its current work mode; this method intentionally does not set one.
@@ -990,7 +1089,7 @@ class RobotHub:
         capabilities = self.capabilities
         if not capabilities.cleaning.supports_clean_type("rooms"):
             raise UnsupportedCommand("this robot does not support cleaning specific rooms")
-        room_ids = [int(room) for room in rooms or []]
+        room_ids = [str(room) for room in rooms or []]
         if not room_ids:
             raise ValueError("rooms must contain at least one room id")
         maximum = capabilities.cleaning.room_count_max
@@ -1002,7 +1101,7 @@ class RobotHub:
         driver = self._require_driver()
         await self._command(lambda: driver.clean_rooms(room_ids, int(count)))
 
-    async def set_mode(self, mode: str) -> None:
+    async def _set_mode(self, mode: str) -> None:
         capabilities = self.capabilities
         if not capabilities.cleaning.supports_work_mode(mode):
             raise ValueError(
@@ -1012,32 +1111,11 @@ class RobotHub:
         driver = self._require_driver()
         await self._command(lambda: driver.set_work_mode(mode))
 
-    async def start_clean(self) -> None:
+    async def _start_clean(self) -> None:
         if not self.capabilities.cleaning.supports_clean_type("auto"):
             raise UnsupportedCommand("this robot does not support automatic cleaning")
         driver = self._require_driver()
         await self._command(lambda: driver.start_clean())
-
-    async def stop_everything(self) -> None:
-        """Panic. Stop motion first, then stop a clean/return that was already running."""
-        self._cancel_pulses()
-        self._cancel_turn()
-        self._cancel_motion_tracking()
-        self._set_driving(None)
-        self._last_input = time.monotonic()
-        # Decide before the stop round trip: that reply can carry state events (the robot
-        # may report idle), and the clean must still be stopped in that case.
-        was_cleaning = self._state.get("state") in {"cleaning", "returning"}
-        try:
-            await self._send_stop()
-        except Exception:  # noqa: BLE001
-            _LOGGER.warning("stop_motion failed", exc_info=True)
-        if was_cleaning:
-            driver = self._require_driver()
-            try:
-                await self._command(lambda: driver.stop_cleaning())
-            except Exception:  # noqa: BLE001
-                _LOGGER.warning("stop_cleaning failed", exc_info=True)
 
     # -- motion tracking -------------------------------------------------------------
     def _start_motion_tracking(
@@ -1146,9 +1224,10 @@ class RobotHub:
                 if seq != self._motion_seq:
                     return
                 try:
+                    receipt = self._receipts.get("position")
                     await self._require_driver().refresh_state()
                     refresh_errors = 0
-                    pose_seen = True
+                    pose_seen = pose_seen or self._receipts.get("position") != receipt
                 except Exception:  # noqa: BLE001 - a failed read only means "no update"
                     refresh_errors += 1
                     _LOGGER.debug("motion refresh failed", exc_info=True)
@@ -1194,7 +1273,7 @@ class RobotHub:
                                 return
                             try:
                                 await self._command(
-                                    lambda: self._require_driver().go_home()
+                                    lambda: self._retry_return(seq, start_command_epoch)
                                 )
                             except Exception:  # noqa: BLE001 - tracker reports the timeout
                                 _LOGGER.warning(
@@ -1211,6 +1290,7 @@ class RobotHub:
                     not self._bounded_motion_running()
                     and pose_seen
                     and refresh_errors == 0
+                    and self._fresh("position")
                     and elapsed >= grace_s
                     and quiet >= _MOTION_QUIET_S
                     and (kind != "return" or moved or bool(at_station))
@@ -1303,6 +1383,12 @@ class RobotHub:
         """
         while True:
             await asyncio.sleep(0.1)
+            record = self._actions.get(self._current_action) if self._current_action else None
+            if (record and record.state in {"accepted", "running"}
+                    and record.request.operation in {"move", "turn"}
+                    and time.monotonic() - self._last_heartbeat >= self.settings.watchdog_s):
+                await self.stop(Caller(id="deadman"))
+                continue
             driving = self._state.get("driving")
             if driving is None:
                 continue
@@ -1324,3 +1410,481 @@ class RobotHub:
                 await self._send_stop()
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("watchdog stop failed")
+
+    # -- shared application boundary -----------------------------------------------
+    def _fresh(self, field: str) -> bool:
+        received = self._receipts.get(field)
+        return bool(self._state.get("connected") and received is not None
+                    and time.time() - received <= self.settings.freshness_s)
+
+    def _map_context(self) -> MapContext | None:
+        scene = self._map_service.scene if self._map_service else None
+        if not scene or not self._state.get("map", {}).get("loaded"):
+            return None
+        return MapContext(mid=str(scene["mid"]), frame_id=scene["frame_id"], revision=scene["revision"])
+
+    def _policy_allows(self) -> bool:
+        device = self._state.get("device", {})
+        return not self.settings.read_only and bool(
+            self.settings.allow_unverified
+            or (device.get("profile_verified") and device.get("profile_supported")))
+
+    async def describe(self) -> Description:
+        declared = copy.deepcopy(self._state.get("capabilities", {}))
+        effective = copy.deepcopy(declared)
+        if not self._policy_allows():
+            if "drive" in effective:
+                effective["drive"]["acts"] = []
+                effective["drive"]["turn"]["style"] = "none"
+            if "cleaning" in effective:
+                effective["cleaning"].update(clean_types=[], work_modes=[])
+            effective.update(point_cleaning=False, point_navigation=False, raw_commands=False)
+            if "station" in effective:
+                effective["station"]["available"] = False
+        else:
+            effective["raw_commands"] = bool(self.settings.allow_raw and declared.get("raw_commands"))
+        return Description(instance_id=self.instance_id, brand=self._state.get("device", {}).get("brand", self.settings.brand),
+                           profile=self._state.get("device", {}).get("profile") or self.settings.profile,
+                           policy={"read_only": self.settings.read_only,
+                                   "allow_unverified": self.settings.allow_unverified,
+                                   "allow_raw": self.settings.allow_raw},
+                           declared_capabilities=declared, effective_capabilities=effective, brands=describe_brands())
+
+    async def observe(self) -> Observation:
+        readings = {key: Reading(value=copy.deepcopy(self._reading_values.get(key, self._state.get(key))),
+                                received_at=received, fresh=self._fresh(key))
+                    for key, received in self._receipts.items()}
+        for key in ("position", "state", "battery", "station", "work_mode", "station_state"):
+            readings.setdefault(key, Reading(value=copy.deepcopy(self._state.get(key))))
+        return Observation(instance_id=self.instance_id, connection_generation=self.connection_generation,
+                           sequence=self._sequence, generated_at=time.time(),
+                           connected=bool(self._state.get("connected")),
+                           device=copy.deepcopy(self._state.get("device", {})),
+                           capabilities=(await self.describe()).effective_capabilities,
+                           control_owner=self._owner, unreconciled=self._unreconciled,
+                           readings=readings, map=self._map_context(), current_action=self._current_action,
+                           state={**copy.deepcopy(self.state), "capabilities": (await self.describe()).effective_capabilities})
+
+    async def connect(self, caller: Caller) -> Observation:
+        if self._stopping:
+            raise ServiceError("conflict", "stop attempts are still in progress")
+        async with self._lifecycle_lock:
+            if not self._state.get("connected"):
+                try:
+                    await self.start()
+                except Exception as exc:
+                    await self.close()
+                    raise ServiceError("unavailable", str(exc)) from exc
+        await self._broadcast()
+        return await self.observe()
+
+    async def disconnect(self, caller: Caller) -> Observation:
+        if self._stopping:
+            raise ServiceError("conflict", "stop attempts are still in progress")
+        async with self._lifecycle_lock:
+            if self._owner is not None and self._owner != caller.id:
+                raise ServiceError("conflict", "another caller owns control")
+            await self.close()
+        await self._broadcast()
+        return await self.observe()
+
+    async def get_map(self, *, refresh: bool = False) -> dict:
+        if not self._state.get("connected"):
+            raise ServiceError("unavailable", "robot is disconnected")
+        if not self.capabilities.map.available:
+            raise ServiceError("unsupported", "this robot has no floorplan")
+        try:
+            return await self.ensure_map(refresh=refresh)
+        except Exception as exc:
+            raise ServiceError("unavailable", str(exc)) from exc
+
+    async def get_trace(self, *, refresh: bool = False) -> dict:
+        payload, status = await self.trace_payload(refresh=refresh)
+        if status != 200:
+            raise ServiceError("unsupported" if status in {409, 501} else "unavailable", str(payload.get("error", "trace unavailable")))
+        return payload
+
+    def _recovery_evidence(self) -> bool:
+        record = self._actions.get(self._current_action) if self._current_action else None
+        if record and record.request.operation in {"move", "turn", "raw"}:
+            return False  # idle can be reported during motion; raw effects are deliberately unclassified
+        return self._fresh("state") and self._reading_values.get("state") in {"idle", "docked", "charging"}
+
+    async def take_control(self, caller: Caller, request: ControlRequest) -> ControlResult:
+        if self._stopping:
+            raise ServiceError("conflict", "stop attempts are still in progress")
+        if (self._state.get("connected") and not request.reviewed_recovery
+                and self._current_action is None
+                and (not self._fresh("state") or (self.capabilities.pose and not self._fresh("position")))):
+            await self._refresh_state_evidence()
+        async with self._admission_lock:
+            if self._stopping:
+                raise ServiceError("conflict", "stop attempts are still in progress")
+            if self._current_action is not None:
+                current = self._actions[self._current_action]
+                recovered = self._recovery_evidence() and self._receipts.get("state", 0) > current.updated_at
+                if not request.reviewed_recovery and not recovered:
+                    raise ServiceError("conflict", "an action is active or requires recovery")
+                if current.state not in {"unknown", "failed", "canceled"}:
+                    raise ServiceError("conflict", "stop the active action before recovery")
+            if self._unreconciled:
+                if request.reviewed_recovery or self._recovery_evidence():
+                    self._unreconciled = False
+                    self._current_action = None
+                else:
+                    raise ServiceError("conflict", "fresh idle evidence or reviewed recovery is required")
+            if self._owner not in {None, caller.id} and not request.takeover:
+                raise ServiceError("conflict", "another caller owns control; explicit takeover is required")
+            self._owner = caller.id
+            self._last_input = self._last_heartbeat = time.monotonic()
+        await self._broadcast()
+        return ControlResult(owner=self._owner, unreconciled=self._unreconciled)
+
+    async def release_control(self, caller: Caller) -> ControlResult:
+        async with self._admission_lock:
+            self._require_owner(caller)
+            if self._current_action or self._unreconciled:
+                raise ServiceError("conflict", "action outcome must be reconciled before releasing control")
+            self._owner = None
+        await self._broadcast()
+        return ControlResult(owner=None)
+
+    async def heartbeat(self, caller: Caller) -> ControlResult:
+        self._require_owner(caller)
+        self._last_input = self._last_heartbeat = time.monotonic()
+        return ControlResult(owner=self._owner, unreconciled=self._unreconciled)
+
+    async def _refresh_state_evidence(self) -> None:
+        generation, driver, epoch = self.connection_generation, self._require_driver(), self._dispatch_epoch
+        if self._stopping:
+            raise ServiceError("conflict", "stop attempts are still in progress")
+        try:
+            await driver.refresh_state()
+        except Exception as exc:
+            raise ServiceError("unavailable", f"state refresh failed: {exc}") from exc
+        if generation != self.connection_generation or driver is not self._driver or epoch != self._dispatch_epoch:
+            raise ServiceError("stale", "connection or control context changed during state refresh")
+        if self._stopping:
+            raise ServiceError("conflict", "stop attempts are still in progress")
+
+    def _require_owner(self, caller: Caller) -> None:
+        if self._owner != caller.id:
+            raise ServiceError("conflict", "take control before submitting commands")
+
+    def _validate_action(self, request: ActionRequest, *, preview: bool = False, freshness: bool = True) -> None:
+        if not self._state.get("connected"):
+            raise ServiceError("unavailable", "robot is disconnected")
+        if request.expected_instance_id != self.instance_id or request.expected_connection_generation != self.connection_generation:
+            raise ServiceError("stale", "application instance or connection generation changed")
+        if request.expected_map_revision is not None and request.expected_map_revision != self._map_context():
+            raise ServiceError("stale", "map context changed")
+        if not preview and not self._policy_allows():
+            raise ServiceError("forbidden", "robot control is disabled by policy")
+        c, op, args = self.capabilities, request.operation, request.arguments
+        if op == "raw" and not self.settings.allow_raw:
+            raise ServiceError("forbidden", "raw commands are disabled")
+        supported = {
+            "move": lambda: args.direction in c.motion.acts,
+            "turn": lambda: c.motion.turn_style != "none" and args.degrees <= c.motion.turn_max_degrees,
+            "clean_rooms": lambda: c.cleaning.supports_clean_type("rooms"),
+            "clean_at_point": lambda: c.point_cleaning,
+            "navigate_to": lambda: c.point_navigation,
+            "automatic_clean": lambda: c.cleaning.supports_clean_type("auto"),
+            "work_mode": lambda: c.cleaning.supports_work_mode(args.mode),
+            "return_to_station": lambda: c.station.available,
+            "raw": lambda: c.raw_commands,
+        }
+        if not supported[op]():
+            raise ServiceError("unsupported", f"{op} is unsupported by this robot")
+        if op in {"clean_rooms", "clean_at_point", "navigate_to"}:
+            if request.expected_map_revision is None or self._map_context() is None:
+                raise ServiceError("stale", "this operation requires current map context")
+            scene = self._map_service.scene
+            if op == "clean_rooms":
+                if args.count > c.cleaning.room_count_max:
+                    raise ServiceError("invalid", "room repetition exceeds model limit")
+                if not set(args.rooms).issubset({str(room["id"]) for room in scene["rooms"]}):
+                    raise ServiceError("invalid", "room IDs do not belong to the current map")
+            else:
+                bounds = scene["bounds"]
+                if not (bounds["min_x"] <= args.x <= bounds["max_x"] and bounds["min_y"] <= args.y <= bounds["max_y"]):
+                    raise ServiceError("invalid", "point is outside map bounds")
+        if op in {"move", "turn"} and (not c.pose or (freshness and not self._fresh("position"))):
+            raise ServiceError("stale", "manual motion requires a fresh robot pose")
+
+    async def preview(self, caller: Caller, request: ActionRequest) -> Preview:
+        # Preview evaluates physical validity even in read-only policy, without acquiring control.
+        self._validate_action(request, preview=True, freshness=False)
+        if request.operation in {"move", "turn"} and not self._fresh("position"):
+            await self._refresh_state_evidence()
+        await self._refresh_action_map(request)
+        self._validate_action(request, preview=True)
+        return Preview(request=request, effect=f"{request.operation}: {request.arguments.model_dump()}")
+
+    def _prune_actions(self) -> None:
+        cutoff = time.time() - 1800
+        for action_id, record in list(self._actions.items()):
+            if record.completed_at is not None and record.completed_at < cutoff and action_id != self._current_action:
+                del self._actions[action_id]
+                self._action_changed.pop(action_id, None)
+                self._action_tasks.pop(action_id, None)
+                self._primary_commands.discard(action_id)
+                self._continuation_failed.discard(action_id)
+
+    def _retained_request(self, caller: Caller, request: ActionRequest) -> ActionRecord | None:
+        self._prune_actions()
+        for record in self._actions.values():
+            if record.caller_id == caller.id and record.request.request_id == request.request_id:
+                if record.request != request:
+                    raise ServiceError("conflict", "request ID was already used with a different payload")
+                return record.model_copy(deep=True)
+        return None
+
+    async def _refresh_action_map(self, request: ActionRequest) -> None:
+        expected = request.expected_map_revision
+        if expected is None:
+            return
+        if self._map_service is None or self._driver is None or self._driver.map_provider is None:
+            raise ServiceError("stale", "map context is unavailable")
+        generation, epoch = self.connection_generation, self._dispatch_epoch
+        try:
+            descriptor = await self._driver.map_provider.active_map()
+        except Exception as exc:
+            raise ServiceError("unavailable", f"map revision check failed: {exc}") from exc
+        if generation != self.connection_generation or epoch != self._dispatch_epoch:
+            raise ServiceError("stale", "connection or control context changed during map refresh")
+        current = (MapContext(mid=str(descriptor.mid), frame_id=descriptor.frame_id,
+                              revision=dict(descriptor.revision)) if descriptor else None)
+        if current != expected:
+            self._map_service.invalidate()
+            self._state["map"]["loaded"] = False
+            raise ServiceError("stale", "live map revision changed; reload the map before retrying")
+
+    async def submit(self, caller: Caller, request: ActionRequest) -> ActionRecord:
+        retained = self._retained_request(caller, request)
+        if retained is not None:
+            return retained
+        self._require_owner(caller)
+        self._validate_action(request, freshness=False)
+        if request.operation in {"move", "turn"} and not self._fresh("position"):
+            await self._refresh_state_evidence()
+        await self._refresh_action_map(request)
+        async with self._admission_lock:
+            retained = self._retained_request(caller, request)
+            if retained is not None:
+                return retained
+            if self._stopping:
+                raise ServiceError("conflict", "stop attempts are still in progress")
+            self._require_owner(caller)
+            self._validate_action(request)
+            if self._current_action or self._unreconciled:
+                raise ServiceError("conflict", "robot is busy or requires recovery")
+            if len(self._actions) >= 256:
+                raise ServiceError("conflict", "action record capacity reached; retained records cannot be evicted")
+            now = time.time()
+            record = ActionRecord(id=str(uuid.uuid4()), caller_id=caller.id, request=request.model_copy(deep=True),
+                                  connection_generation=self.connection_generation, created_at=now, updated_at=now)
+            self._actions[record.id] = record
+            self._action_changed[record.id] = asyncio.Event()
+            self._current_action = record.id
+            if request.operation in {"move", "turn"}:
+                self._last_heartbeat = time.monotonic()
+            self._action_tasks[record.id] = asyncio.create_task(self._run_action(record, self._dispatch_epoch))
+        await self._broadcast()
+        return record.model_copy(deep=True)
+
+    def _check_fence(self, *, context: bool = True) -> None:
+        fence = _ACTION_FENCE.get()
+        if fence is not None:
+            action_id, generation, epoch = fence
+            if (self._current_action != action_id or generation != self.connection_generation
+                    or epoch != self._dispatch_epoch):
+                raise asyncio.CancelledError
+            request = self._actions[action_id].request
+            if context and request.expected_map_revision is not None and request.expected_map_revision != self._map_context():
+                raise ServiceError("stale", "map context changed before native dispatch")
+
+    def _update_action(self, record: ActionRecord, state: str, *, reason: str | None = None) -> None:
+        record.state = state
+        record.reason = reason
+        record.updated_at = time.time()
+        if state in {"succeeded", "failed", "canceled", "unknown"}:
+            record.completed_at = record.updated_at
+        self._action_changed[record.id].set()
+        self._action_changed[record.id] = asyncio.Event()
+
+    async def _run_action(self, record: ActionRecord, epoch: int) -> None:
+        token = _ACTION_FENCE.set((record.id, record.connection_generation, epoch))
+        try:
+            self._check_fence()
+            self._validate_action(record.request)
+            self._update_action(record, "running")
+            await self._broadcast()
+            request, args = record.request, record.request.arguments
+            start_receipts = dict(self._receipts)
+            if request.operation == "move":
+                await self._drive(args.direction, args.pulses)
+                if self._pulses:
+                    await self._pulses
+            elif request.operation == "turn":
+                await self._turn_angle(args.direction, args.degrees)
+                if self._turn:
+                    await self._turn
+            elif request.operation == "clean_rooms":
+                await self._clean_rooms(args.rooms, args.count)
+            elif request.operation == "clean_at_point":
+                await self._clean_at_point(args.x, args.y)
+            elif request.operation == "navigate_to":
+                await self._command(lambda: self._require_driver().navigate_to_point(args.x, args.y))
+            elif request.operation == "automatic_clean":
+                await self._start_clean()
+            elif request.operation == "work_mode":
+                await self._set_mode(args.mode)
+            elif request.operation == "return_to_station":
+                await self._return_to_station()
+            elif request.operation == "raw":
+                await self._send_raw(args.rcp, args.body)
+            self._check_fence()
+            if record.acknowledgement == "rejected":
+                self._cancel_motion_tracking()
+                self._update_action(record, "failed", reason="native command rejected")
+                self._current_action = None
+                return
+            if record.id in self._continuation_failed:
+                self._unreconciled = True
+                self._update_action(record, "unknown", reason="a continuation command was not acknowledged")
+                return
+            if request.operation == "work_mode" and record.acknowledgement == "accepted":
+                record.observed_result = {"reported_mode": self._state.get("work_mode"),
+                                          "mode_confirmed": self._receipts.get("work_mode") != start_receipts.get("work_mode")
+                                          and self._state.get("work_mode") == args.mode}
+                self._update_action(record, "succeeded", reason="native acknowledgement; reported mode is separate evidence")
+                self._current_action = None
+                return
+            if request.operation in {"move", "turn", "return_to_station"} and self._motion_task:
+                await self._motion_task
+                self._check_fence()
+                motion = dict(self._state.get("motion") or {})
+                record.observed_result.update(motion)
+                if motion.get("settled"):
+                    if request.operation != "return_to_station":
+                        # Stillness is observable; command achievement requires model calibration.
+                        record.observed_result["requested_motion_achieved"] = None
+                        self._unreconciled = True
+                        self._update_action(record, "unknown", reason="observed stillness; requested displacement is not verified")
+                        return
+                    if self._fresh("state") and self._receipts.get("state", 0) > record.created_at and self._reading_values.get("state") in {"docked", "charging"}:
+                        self._update_action(record, "succeeded", reason="fresh docking evidence")
+                        self._current_action = None
+                        return
+            self._unreconciled = True
+            self._update_action(record, "unknown", reason="native acknowledgement does not establish physical completion")
+        except asyncio.CancelledError:
+            if record.state not in {"canceled", "unknown", "stopping"}:
+                self._unreconciled = True
+                self._update_action(record, "unknown", reason="dispatch interrupted; physical outcome unknown")
+        except Exception as exc:
+            self._unreconciled = True
+            self._update_action(record, "unknown", reason=f"{type(exc).__name__}: {exc}")
+        finally:
+            _ACTION_FENCE.reset(token)
+            await self._broadcast()
+
+    async def get_action(self, action_id: str) -> ActionRecord:
+        self._prune_actions()
+        if action_id not in self._actions:
+            raise ServiceError("missing", "action is absent or expired; inspect current robot state")
+        return self._actions[action_id].model_copy(deep=True)
+
+    async def wait_action(self, action_id: str, *, timeout_s: float = 30) -> ActionRecord:
+        if not math.isfinite(timeout_s) or not 0 <= timeout_s <= 30:
+            raise ServiceError("invalid", "timeout_s must be between 0 and 30")
+        record = await self.get_action(action_id)
+        if record.state not in {"succeeded", "failed", "canceled", "unknown"}:
+            event = self._action_changed[action_id]
+            try:
+                await asyncio.wait_for(event.wait(), timeout_s)
+            except asyncio.TimeoutError:
+                pass
+        return await self.get_action(action_id)
+
+    def _invalidate_actions(self, reason: str) -> None:
+        self._dispatch_epoch += 1
+        for action_id, task in tuple(self._action_tasks.items()):
+            if not task.done() and task is not asyncio.current_task():
+                task.cancel()
+        if self._current_action:
+            record = self._actions[self._current_action]
+            self._update_action(record, "unknown", reason=reason)
+            self._unreconciled = True
+
+    async def cancel(self, caller: Caller, action_id: str) -> StopResult:
+        await self.get_action(action_id)
+        if action_id != self._current_action:
+            raise ServiceError("conflict", "action no longer owns the physical lane")
+        return await self.stop(caller)
+
+    async def stop(self, caller: Caller) -> StopResult:
+        self._stopping += 1
+        try:
+            current = self._actions.get(self._current_action) if self._current_action else None
+            operation = current.request.operation if current else None
+            # Invalidate queued native work before the first await, including held-turn fallback stops.
+            self._invalidate_actions("stop requested; interruption not yet confirmed")
+            if current is not None:
+                self._update_action(current, "stopping", reason="native stop attempts in progress")
+            self._cancel_pulses()
+            self._cancel_turn()
+            self._cancel_motion_tracking()
+            self._set_driving(None)
+            if not self._state.get("connected") or self._driver is None:
+                if current is not None:
+                    self._update_action(current, "unknown", reason="disconnected; no native stop attempt")
+                return StopResult(local_cancellation=current is not None, attempted=False, errors=["robot is disconnected"])
+            was_cleaning = (self._state.get("state") in {"cleaning", "returning"}
+                            or operation in {"clean_rooms", "clean_at_point", "automatic_clean", "return_to_station", "navigate_to", "raw"})
+            await self._broadcast()
+            before = time.time()
+            results, errors = [], []
+            token = _ACTION_FENCE.set(None)
+            try:
+                if self.capabilities.stop_motion:
+                    try:
+                        results.append(await self._send_stop())
+                    except Exception as exc:
+                        errors.append(str(exc))
+                if was_cleaning and self.capabilities.stop_cleaning_effect != "none":
+                    try:
+                        results.append(await self._command(lambda: self._require_driver().stop_cleaning()))
+                    except Exception as exc:
+                        errors.append(str(exc))
+            finally:
+                _ACTION_FENCE.reset(token)
+            # Some models report idle throughout manual motion; it cannot prove interruption.
+            observed = bool(was_cleaning and operation not in {"move", "turn", "raw"}
+                            and self._receipts.get("state", 0) >= before
+                            and self._reading_values.get("state") in {"idle", "docked", "charging", "paused"})
+            effect = self.capabilities.stop_cleaning_effect if was_cleaning else "hold" if self.capabilities.stop_motion else "none"
+            if observed and effect != "return":
+                self._unreconciled = False
+                if self._current_action:
+                    self._update_action(self._actions[self._current_action], "canceled", reason="fresh interruption evidence")
+                    self._current_action = None
+            elif results or errors:
+                self._unreconciled = True
+            result = StopResult(local_cancellation=current is not None, attempted=bool(results or errors),
+                              acknowledgement="accepted" if results and all(r.ok for r in results) and not errors else "rejected" if any(r.acknowledgement == "rejected" for r in results) and not errors else "unknown",
+                              observed_interruption=observed, effect=effect, errors=errors)
+            if current is not None:
+                current.observed_result["stop"] = result.model_dump(mode="json")
+                if current.state == "stopping":
+                    self._update_action(current, "unknown", reason="stop attempted; physical interruption unconfirmed")
+            await self._broadcast()
+            return result
+        finally:
+            self._stopping -= 1
+
+    async def _retry_return(self, seq: int, command_epoch: int) -> CommandResult:
+        if seq != self._motion_seq or self._command_epoch != command_epoch + 1:
+            raise asyncio.CancelledError
+        return await self._require_driver().go_home()

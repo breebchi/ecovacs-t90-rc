@@ -30,15 +30,20 @@ class CommandResult:
     """One command, its wire payload and the decoded reply."""
 
     rcp: str
+    acknowledgement: str = "unknown"
     body: Any = None
     code: int | None = None
     message: str = ""
     reply: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.acknowledgement not in {"accepted", "rejected", "unknown"}:
+            raise ValueError("invalid command acknowledgement")
+
     @property
     def ok(self) -> bool:
-        """Firmware codes: 0 is ok; None means the link carries no code at all."""
-        return self.code in (0, None)
+        """Only explicit acceptance is acknowledgement; it never proves physical completion."""
+        return self.acknowledgement == "accepted"
 
     def as_log_entry(self) -> dict[str, Any]:
         """The `state.log` shape. Wire-level keys are the contract the smoke test checks."""

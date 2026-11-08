@@ -1,242 +1,138 @@
-"""The MCP server: tool registration, the model-facing documentation, and the CLI.
-
-This is the only module that imports the MCP SDK. Everything it exposes is a thin wrapper:
-the actual robot logic and the safety rules live in `tools.py`, the HTTP seam in
-`gateway.py`, the wiring in `config.py`. The wrappers below are deliberately explicit
-instead of loop-generated, because their docstrings *are* the tool descriptions a model
-reads — wording matters as much as the code.
-
-Why stdio: AI hosts launch MCP servers as subprocesses. Because the protocol owns stdout,
-every log line goes to stderr; `--check` and `--print-config` are the only things that write
-to stdout and neither is a server mode. `--http` serves the same tools over the SDK's
-streamable-HTTP transport for clients that connect by URL instead.
-
-The bridge sends no HTTP request while building or initialising: `build_server` only wires
-objects together. An agent sees the robot's real state only when it calls a read tool.
-"""
-
+"""MCP presentation of the common robot service; construction performs no I/O."""
 from __future__ import annotations
-
 import argparse
+import asyncio
 import json
 import logging
 import os
 import sys
 from dataclasses import replace
 from typing import Any
-
+from pydantic import BaseModel, ValidationError
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-
-from .config import REPO_ROOT, McpSettings, load_bridge_env
+from ..contracts import ControlRequest, ServiceError
+from .config import REPO_ROOT, McpSettings
 from .gateway import GatewayClient, GatewayError, GatewayUnreachable
-from .tools import RobotToolError, RobotTools
+from .tools import RobotTools
 
-__all__ = ["TOOL_NAMES", "build_server", "main"]
+_INSTRUCTIONS = """One robot session is owned by the separately running gateway. Read robot_describe and
+robot_status first. Explicitly connect and take control before submitting actions. Actions return IDs:
+acceptance and acknowledgement do not prove physical completion. Use robot_action_status or bounded
+robot_wait_action; an early wait retains the same action ID. Never automatically resend after an
+ambiguous submission timeout. Map point/room commands use the observed map frame and revision.
+robot_clean_at_point starts cleaning, not pure navigation. Only command physical motion when asked.
+Dry run uses service preview for actions. robot_stop is always real; the declared stop effect may
+include return movement. Caller labels are attribution, not authentication."""
 
-_VERSION = "0.1.0"
-
-#: The tool names in this server, in display order. Kept next to the registration so a
-#: reviewer can compare the two lists at a glance; the protocol tests pin it.
-TOOL_NAMES: tuple[str, ...] = (
-    "robot_status",
-    "robot_map",
-    "robot_connect",
-    "robot_move",
-    "robot_turn",
-    "robot_stop",
-    "robot_goto",
-    "robot_clean_rooms",
-    "robot_set_work_mode",
-    "robot_start_clean",
-    "robot_return_to_station",
-    "robot_raw",
-    "robot_settle",
-    "robot_wait_for_idle",
-)
-
-#: Sent to the client in the `initialize` result. This is the model's system-level briefing;
-#: per-tool docs carry the details.
-_INSTRUCTIONS = """\
-This server controls a physical floor-cleaning robot through a local ecovacs-t90-rc gateway.
-
-Start with robot_status (and robot_map when choosing a point or a room). Commands are real:
-robot_move sends a self-terminating hop of roughly a metre, robot_turn a held rotation of a
-few degrees of accuracy, and robot_goto / robot_clean_rooms are CLEAN commands, not joystick
-positioning. Prefer one small step at a time and re-read the pose between steps.
-
-Safety: only move the robot when the user asked for it. If the state is surprising, the robot
-is near people or pets, or anything looks wrong, call robot_stop — it is never gated, never
-dry-run, and always safe. Set ROBOT_MCP_DRY_RUN=1 to make every command a preview.
-
-If the gateway is unreachable, ask the user to start it with ./start.sh — do not start a
-second gateway yourself, only one process may hold the robot's session. A connected gateway
-that reports connected=false needs robot_connect.
-"""
-
-
-def _expose(call: Any) -> Any:
-    """Run one RobotTools method and translate expected failures into MCP tool errors.
-
-    `ToolError` makes the SDK return `is_error=True` with the message as content, which the
-    model reads; a bare exception would be logged as a crash and hidden from it.
-    """
+async def _expose(awaitable):
     try:
-        return call()
-    except ToolError:
-        raise
-    except (RobotToolError, GatewayError) as exc:
-        raise ToolError(str(exc)) from exc
+        result = await awaitable
+        return result.model_dump(mode='json') if isinstance(result, BaseModel) else result
+    except (ServiceError, GatewayError, ValidationError) as exc:
+        prefix = f'{exc.code}: ' if isinstance(exc, ServiceError) else ''
+        raise ToolError(prefix + str(exc)) from exc
 
 
-def build_server(
-    settings: McpSettings | None = None, client: GatewayClient | None = None
-) -> MCPServer:
-    """Wire the tools together. Performs no network I/O and sends no robot command."""
+def build_server(settings=None, client=None) -> MCPServer:
     settings = settings or McpSettings()
-    client = client or GatewayClient(
-        settings.gateway_url, timeout_s=settings.http_timeout_s
-    )
+    client = client or GatewayClient(settings.gateway_url, timeout_s=settings.http_timeout_s)
     tools = RobotTools(client, settings)
+    server = MCPServer(name='robot', title='Robot vacuum service', version='0.2.0', instructions=_INSTRUCTIONS)
+    async def robot_describe():
+        """Describe configured profile, policy and declared/effective capabilities without connecting."""
+        return await _expose(client.describe())
 
-    server = MCPServer(
-        name="ecovacs-robot",
-        title="Ecovacs robot gateway",
-        description=(
-            "Control a floor-cleaning robot through the ecovacs-t90-rc gateway: read state "
-            "and floorplan, step and turn, send it to a point, clean rooms, and stop it."
-        ),
-        version=_VERSION,
-        instructions=_INSTRUCTIONS,
-    )
+    async def robot_status():
+        """Return the shared observation with independent freshness, action and control state."""
+        return await _expose(client.observe())
 
-    def robot_status() -> dict[str, Any]:
-        """Report the robot's cached state in one cheap read: connection, device/profile,
-        battery, robot state and current activity, work mode, position (mm) and heading,
-        station pose, docked/at-station, clean stats, capabilities, safety limits, recent
-        activity and the last command. Start here, and call it again after motion. Sends
-        nothing."""
-        return _expose(tools.status)
+    async def robot_map(refresh: bool = False, include_geometry: bool = False):
+        """Read the map frame/revision and opaque room IDs; refresh is read-only."""
+        return await _expose(_map(client, refresh, include_geometry))
 
-    def robot_map(refresh: bool = False, include_geometry: bool = False) -> dict[str, Any]:
-        """Return the decoded floorplan: map id/name/angle, bounds in millimetres, and the
-        named rooms with their ids and centre coordinates, plus where the robot and station
-        are. Use room ids with robot_clean_rooms and x,y coordinates with robot_goto.
-        refresh=true forces a fresh read from the robot; include_geometry=true adds the
-        outline and room polygons (large). Read-only."""
-        return _expose(lambda: tools.map(refresh=refresh, include_geometry=include_geometry))
+    async def robot_connect():
+        """Explicitly open the one gateway robot session using read-only startup."""
+        return await _expose(client.connect(tools.caller))
 
-    def robot_connect() -> dict[str, Any]:
-        """Open the robot session on the gateway (login + cloud link). The gateway's connect
-        is read-only: it sends state/map queries, never motion. Use it when robot_status says
-        connected=false. In dry-run mode this is only previewed."""
-        return _expose(tools.connect)
+    async def robot_disconnect():
+        """Disconnect through common lifecycle/control policy."""
+        return await _expose(client.disconnect(tools.caller))
 
-    def robot_move(direction: str = "forward", pulses: int = 1) -> dict[str, Any]:
-        """Drive in one direction for one or more discrete, self-terminating pulses:
-        direction is "forward" or "backward", pulses 1-10 (sent with the robot's pulse gap).
-        Waits for the sequence to finish and reports the MEASURED movement, so the returned
-        position is usable for the next decision. Measured on a T90: one forward pulse is
-        ~0.97 m and one backward pulse ~0.41 m in about 5 s; other robots differ. Clear the
-        floor first, prefer one pulse at a time, and keep robot_stop within reach."""
-        return _expose(lambda: tools.move(direction=direction, pulses=pulses))
+    async def robot_take_control(takeover: bool = False, reviewed_recovery: bool = False):
+        """Acquire control; recovery requires explicit operator review of uncertain physical state."""
+        return await _expose(client.take_control(tools.caller, ControlRequest(takeover=takeover, reviewed_recovery=reviewed_recovery)))
 
-    def robot_turn(direction: str = "left", degrees: float = 45.0) -> dict[str, Any]:
-        """Rotate in place: direction "left" or "right", degrees 1-360. The gateway holds the
-        turn for degrees/turn_rate and then stops it; a measured T90 achieves
-        15/30/45/90/180-degree steps with a few degrees of error and wheel slip. Waits for
-        the rotation and reports the heading before/after. Prefer small corrections and verify
-        with robot_status."""
-        return _expose(lambda: tools.turn(direction=direction, degrees=degrees))
+    async def robot_release_control():
+        """Release common control ownership when permitted."""
+        return await _expose(client.release_control(tools.caller))
 
-    def robot_stop() -> dict[str, Any]:
-        """PANIC STOP: send stop motion immediately (never throttled) and, if the robot is
-        cleaning or returning, also send stop-and-return. Takes no arguments, is never
-        dry-run gated and never capability-gated. Call it whenever motion is unexpected, the
-        robot is about to hit something, or a person or pet is in the way. If the gateway is
-        unreachable, tell the user to stop the robot from the vendor app — the error says
-        so."""
-        return _expose(tools.stop)
+    async def robot_heartbeat():
+        """Renew manual-drive ownership; does not cancel autonomous cleaning."""
+        return await _expose(client.heartbeat(tools.caller))
 
-    def robot_goto(x: int, y: int) -> dict[str, Any]:
-        """Send the robot to an x,y point in the map frame (millimetres; the same frame as
-        robot_map and robot_status) and clean that spot. This is a CLEAN command, not a
-        joystick move: the robot drives there and vacuums/mops with its current work mode
-        and needs a mapped robot. robot_status reports progress; robot_stop cancels."""
-        return _expose(lambda: tools.goto(x=x, y=y))
+    async def robot_move(direction: str = "forward", pulses: int = 1):
+        """Submit model-calibrated discrete movement. Returns an action ID, not physical completion."""
+        return await _expose(tools.action("move", {"direction": direction, "pulses": pulses}))
 
-    def robot_clean_rooms(rooms: list[int], count: int = 1) -> dict[str, Any]:
-        """Clean one or more rooms by id, count times each, using the robot's CURRENT work
-        mode. Get the ids and names from robot_map (for example Kitchen 2). count applies to
-        each room (1..room_count_max). Call robot_set_work_mode first if the user asked for
-        mop/vacuum specifically. robot_status shows progress, robot_wait_for_idle blocks
-        until the clean is over, robot_stop cancels."""
-        return _expose(lambda: tools.clean_rooms(rooms, count=count))
+    async def robot_turn(direction: str = "left", degrees: float = 45):
+        """Submit an angle turn. Accuracy and availability depend on the declared model."""
+        return await _expose(tools.action("turn", {"direction": direction, "degrees": degrees}))
 
-    def robot_set_work_mode(mode: str = "vacuum") -> dict[str, Any]:
-        """Set the work mode the robot applies to its NEXT clean: "vacuum", "mop",
-        "vacuumAndMop" or "mopAfterVacuum". Does not change a clean already running. A
-        rejected mode lists the supported ones."""
-        return _expose(lambda: tools.set_work_mode(mode=mode))
+    async def robot_clean_at_point(x: int, y: int):
+        """Start cleaning at a millimetre map point in the current observed frame; may move and clean."""
+        return await _expose(tools.action("clean_at_point", {"x": x, "y": y}))
 
-    def robot_start_clean() -> dict[str, Any]:
-        """Start an automatic full clean: the robot maps and cleans the whole floor in its
-        current work mode. Long autonomous command (minutes) — report that it started, then
-        poll robot_status or call robot_wait_for_idle. robot_stop cancels."""
-        return _expose(tools.start_clean)
+    async def robot_navigate_to(x: int, y: int):
+        """Navigate to a millimetre map point only when the service supports pure navigation."""
+        return await _expose(tools.action("navigate_to", {"x": x, "y": y}))
 
-    def robot_return_to_station() -> dict[str, Any]:
-        """Send the robot back to its charging station (the charge command), stopping any
-        manual pulse sequence first. Long autonomous command; check robot_status for
-        progress. Refused when the robot declares no charging station."""
-        return _expose(tools.return_to_station)
+    async def robot_clean_rooms(rooms: list[str], count: int = 1):
+        """Submit room cleaning with opaque room IDs from robot_map."""
+        return await _expose(tools.action("clean_rooms", {"rooms": rooms, "count": count}))
 
-    def robot_raw(rcp: str, body: Any = None) -> dict[str, Any]:
-        """Escape hatch: send one arbitrary RCP command with an optional JSON body — the raw
-        console equivalent. This bypasses the bridge's capability and safety checks and can
-        move the robot, so only use it when the user explicitly asks for a command the other
-        tools do not cover. A read-only example: rcp="getPos", body=["deebotPos"]."""
-        return _expose(lambda: tools.raw(rcp, body))
+    async def robot_set_work_mode(mode: str):
+        """Submit a supported work mode; acknowledgement and observed mode are distinct."""
+        return await _expose(tools.action("work_mode", {"mode": mode}))
 
-    def robot_settle(timeout_s: float = 15.0) -> dict[str, Any]:
-        """Wait until the robot's pose stops changing; sends no command. Useful after motion
-        started elsewhere (the UI, another script, or a move/turn call whose wait expired).
-        Returns the final position, measured delta and heading change; settled=false means it
-        was still moving when timeout_s expired. Read-only."""
-        return _expose(lambda: tools.settle(timeout_s=timeout_s))
+    async def robot_start_clean():
+        """Submit automatic cleaning; returns immediately with its action ID."""
+        return await _expose(tools.action("automatic_clean", {}))
 
-    def robot_wait_for_idle(timeout_s: float = 60.0) -> dict[str, Any]:
-        """Block until the robot is no longer cleaning or returning and no manual sequence is
-        running, polling the cached state (sends nothing). Use it to wait out a clean/return
-        started by robot_start_clean, robot_clean_rooms or robot_return_to_station. timeout_s
-        caps the wait (max 600 s); on timeout it returns idle=false with the current state —
-        call it again or poll robot_status."""
-        return _expose(lambda: tools.wait_for_idle(timeout_s=timeout_s))
+    async def robot_return_to_station():
+        """Submit return to station; confirmation needs fresh docking evidence."""
+        return await _expose(tools.action("return_to_station", {}))
 
-    registered = (
-        robot_status,
-        robot_map,
-        robot_connect,
-        robot_move,
-        robot_turn,
-        robot_stop,
-        robot_goto,
-        robot_clean_rooms,
-        robot_set_work_mode,
-        robot_start_clean,
-        robot_return_to_station,
-        robot_raw,
-        robot_settle,
-        robot_wait_for_idle,
-    )
-    for function in registered:
-        server.add_tool(function, name=function.__name__)
+    async def robot_raw(rcp: str, body: Any = None):
+        """Submit a development raw command through common policy; disabled by default."""
+        return await _expose(tools.action("raw", {"rcp": rcp, "body": body}))
+
+    async def robot_action_status(action_id: str):
+        """Read the retained action and evidence; never resubmits."""
+        return await _expose(client.get_action(action_id))
+
+    async def robot_wait_action(action_id: str, timeout_s: float = 30):
+        """Wait at most 30 seconds for an action state change; return the same ID even if unfinished."""
+        return await _expose(client.wait_action(action_id, timeout_s=timeout_s))
+
+    async def robot_cancel_action(action_id: str):
+        """Request cancellation; stop attempt and physical interruption are separate evidence."""
+        return await _expose(client.cancel(tools.caller, action_id))
+
+    async def robot_stop():
+        """Always attempt a real stop, including dry-run. May cause return movement; never implicitly connects."""
+        return await _expose(client.stop(tools.caller))
+
+    for handler in (robot_describe, robot_status, robot_map, robot_connect, robot_disconnect, robot_take_control, robot_release_control, robot_heartbeat, robot_move, robot_turn, robot_clean_at_point, robot_navigate_to, robot_clean_rooms, robot_set_work_mode, robot_start_clean, robot_return_to_station, robot_raw, robot_action_status, robot_wait_action, robot_cancel_action, robot_stop,):
+        server.tool()(handler)
     return server
 
+TOOL_NAMES = ('robot_describe', 'robot_status', 'robot_map', 'robot_connect', 'robot_disconnect', 'robot_take_control', 'robot_release_control', 'robot_heartbeat', 'robot_move', 'robot_turn', 'robot_clean_at_point', 'robot_navigate_to', 'robot_clean_rooms', 'robot_set_work_mode', 'robot_start_clean', 'robot_return_to_station', 'robot_raw', 'robot_action_status', 'robot_wait_action', 'robot_cancel_action', 'robot_stop')
 
-# --------------------------------------------------------------------------------------
-# CLI
-# --------------------------------------------------------------------------------------
+async def _map(client, refresh, include_geometry):
+    scene = await client.get_map(refresh=refresh)
+    return scene if include_geometry else {key: value for key, value in scene.items() if key != "layers"}
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m server.mcp_server",
@@ -285,7 +181,6 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Entry point for `python -m server.mcp_server` and `tools/mcp_server.py`."""
     args = _parser().parse_args(argv)
-    load_bridge_env()
     overrides: dict[str, Any] = {}
     if args.gateway_url:
         overrides["gateway_url"] = args.gateway_url
@@ -321,62 +216,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _check(settings: McpSettings) -> int:
-    """Human-facing readiness probe. Never sends motion; the gateway answers read-only."""
-    client = GatewayClient(settings.gateway_url, timeout_s=settings.http_timeout_s)
-    print(f"gateway:   {settings.gateway_url}")
+    async def check():
+        observation = await GatewayClient(settings.gateway_url, timeout_s=settings.http_timeout_s).observe()
+        print('reachable: yes')
+        print(f'connected: {"yes" if observation.connected else "no"}')
+        print(f'tools:     {len(TOOL_NAMES)}')
     try:
-        state = client.get_state()
-    except GatewayUnreachable as exc:
-        print(f"reachable: no\n\n{exc}", file=sys.stderr)
+        asyncio.run(check())
+    except (GatewayError, ServiceError) as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-    except GatewayError as exc:
-        print(f"reachable: no\n\nthe gateway answered with an error: {exc}", file=sys.stderr)
-        return 1
-
-    print("reachable: yes")
-    print(f"tools:     {len(TOOL_NAMES)}")
-    print(f"dry_run:   {settings.dry_run}")
-    if not state.get("connected"):
-        print("connected: no")
-        print(
-            "hint:      the gateway is up but no robot session is open; call robot_connect "
-            "(or start with ROBOT_AUTOCONNECT=1)."
-        )
-        return 0
-
-    activity = state.get("activity") if isinstance(state.get("activity"), dict) else {}
-    robot_activity = activity.get("robot") or {}
-    device = state.get("device") or {}
-    position = state.get("position") or {}
-    map_state = state.get("map") or {}
-    capabilities = state.get("capabilities") or {}
-    print(f"connected: yes ({'simulated' if state.get('simulated') else 'real robot'})")
-    print(
-        "device:    "
-        f"{device.get('name') or device.get('model') or 'unknown robot'} · "
-        f"{device.get('profile_label') or device.get('profile') or 'unknown profile'} · "
-        f"{device.get('protocol') or 'unknown protocol'}"
-    )
-    print(
-        "state:     "
-        f"{state.get('state')} (activity {robot_activity.get('state')}) · "
-        f"battery {state.get('battery')}% · mode {state.get('work_mode')}"
-    )
-    print(
-        "pose:      "
-        f"x={position.get('x')} y={position.get('y')} a={position.get('a')} (mm); "
-        f"at station {robot_activity.get('at_station')}"
-    )
-    print(
-        "map:       "
-        f"loaded {bool(map_state.get('loaded'))} · rooms {map_state.get('rooms')} · "
-        f"mid {map_state.get('mid')}"
-    )
-    drive = capabilities.get("drive") or {}
-    cleaning = capabilities.get("cleaning") or {}
-    print(f"caps:      drive {drive.get('acts')} · clean {cleaning.get('clean_types')}")
-    print()
-    print("ready: point your MCP client at this server (--print-config prints the snippet).")
     return 0
 
 

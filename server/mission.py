@@ -304,16 +304,14 @@ def point_in_polygon(
     return inside
 
 
-def _room_id(room: Mapping[str, Any]) -> int | None:
-    try:
-        return int(room.get("id"))
-    except (TypeError, ValueError):
-        return None
+def _room_id(room: Mapping[str, Any]) -> str | None:
+    value = room.get("room_id", room.get("id"))
+    return value if isinstance(value, str) and value else None
 
 
 def room_at_point(
     rooms: Sequence[Mapping[str, Any]], x: float | int | None, y: float | int | None
-) -> int | None:
+) -> str | None:
     """The id of the room whose polygon contains `(x, y)`, else None.
 
     `rooms` is a sequence of mappings with an `id` and a `points`/`polygon` list; the first
@@ -349,7 +347,7 @@ def scene_rooms(scene: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not isinstance(raw_rooms, (list, tuple)):
         return []
     layers = scene.get("layers")
-    polygons: dict[int, tuple[Any, ...]] = {}
+    polygons: dict[str, tuple[Any, ...]] = {}
     if isinstance(layers, Mapping):
         for layer in layers.get("room") or ():
             if not isinstance(layer, Mapping):
@@ -361,7 +359,7 @@ def scene_rooms(scene: Mapping[str, Any] | None) -> list[dict[str, Any]]:
             if points:
                 polygons.setdefault(room_id, tuple(points))
     merged: list[dict[str, Any]] = []
-    seen: set[int] = set()
+    seen: set[str] = set()
     for raw_room in raw_rooms:
         if not isinstance(raw_room, Mapping):
             continue
@@ -382,8 +380,8 @@ def scene_rooms(scene: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------------------
 # payload builders
 # --------------------------------------------------------------------------------------
-def _room_names(rooms: Sequence[Mapping[str, Any]]) -> dict[int, str]:
-    names: dict[int, str] = {}
+def _room_names(rooms: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    names: dict[str, str] = {}
     for room in rooms:
         room_id = _room_id(room)
         if room_id is not None:
@@ -536,7 +534,7 @@ class MissionTracker:
         self._trace_updated: float | None = None
         self._pose: tuple[float, float] | None = None
         self._rooms: tuple[dict[str, Any], ...] = ()
-        self._room_names: dict[int, str] = {}
+        self._room_names: dict[str, str] = {}
         # session state
         self._session_ever = False
         self._active = False
@@ -554,11 +552,11 @@ class MissionTracker:
         self._stats: dict[str, Any] | None = None
         self._attribution: dict[str, Any] | None = None
         self._plan: CleanPlan | None = None
-        self._executed: tuple[int, ...] = ()
-        self._done_rooms: frozenset[int] = frozenset()
+        self._executed: tuple[str, ...] = ()
+        self._done_rooms: frozenset[str] = frozenset()
         self._executed_key: tuple[Any, ...] | None = None
         self._source = "unknown"
-        self._current_room_id: int | None = None
+        self._current_room_id: str | None = None
         self._current_key: tuple[Any, ...] | None = None
         self._error: str | None = None
         self._trace_error: str | None = None
@@ -874,7 +872,7 @@ class MissionTracker:
         self._stats = {"area": area, "time_s": time}
 
     # -- derived room/trace state ----------------------------------------------------
-    def _room_visits(self) -> tuple[int, ...]:
+    def _room_visits(self) -> tuple[str, ...]:
         """Executed room order: rooms with a dwell-visited clean, first-visit order.
 
         The measured trace visits every planned room in plan order but also transits
@@ -892,12 +890,12 @@ class MissionTracker:
         key = (id(trace), len(trace.points), len(self._rooms), self._rooms_key())
         if self._executed_key == key:
             return self._executed
-        by_room: dict[int, list[int]] = {}
+        by_room: dict[str, list[int]] = {}
         for index, point in enumerate(trace.points):
             room_id = room_at_point(self._rooms, point.x, point.y)
             if room_id is not None:
                 by_room.setdefault(room_id, []).append(index)
-        visits: list[tuple[int, int]] = []  # (first trace index, room id)
+        visits: list[tuple[int, str]] = []  # (first trace index, room id)
         for room_id, indices in by_room.items():
             start = indices[0]
             count = 1
@@ -914,8 +912,8 @@ class MissionTracker:
             if count >= MIN_DWELL_POINTS:
                 visits.append((start, room_id))
         visits.sort()
-        executed: list[int] = []
-        seen: set[int] = set()
+        executed: list[str] = []
+        seen: set[str] = set()
         for _, room_id in visits:
             if room_id not in seen:
                 seen.add(room_id)
@@ -930,14 +928,14 @@ class MissionTracker:
             (room["id"], room.get("name"), room.get("points")) for room in self._rooms
         )
 
-    def _current_trace_room(self) -> int | None:
+    def _current_trace_room(self) -> str | None:
         """The room of the *latest* trace point (the last known cleaning position)."""
         trace = self._trace
         if trace is None or not trace.points or not self._rooms:
             return None
         return room_at_point(self._rooms, trace.points[-1].x, trace.points[-1].y)
 
-    def _current_room(self) -> int | None:
+    def _current_room(self) -> str | None:
         trace = self._trace
         pose = self._pose
         key = (
@@ -947,7 +945,7 @@ class MissionTracker:
         )
         if key == self._current_key:
             return self._current_room_id
-        room_id: int | None = None
+        room_id: str | None = None
         if pose is not None:
             room_id = room_at_point(self._rooms, pose[0], pose[1])
         if room_id is None:
@@ -1035,6 +1033,7 @@ class MissionTracker:
             "executed_rooms": [],
             "current_room": None,
             "progress": {"rooms_total": 0, "rooms_done": 0, "fraction": None},
+            "progress_provenance": None,
             "stats": None,
             "samples": [],
             "trace": None,
@@ -1119,6 +1118,7 @@ class MissionTracker:
             "executed_rooms": list(self._room_visits()),
             "current_room": current_room,
             "progress": progress,
+            "progress_provenance": "inferred_trace_room_visits",
             "stats": None if self._stats is None else dict(self._stats),
             "samples": [dict(sample) for sample in self._samples],
             "trace": trace_payload,

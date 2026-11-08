@@ -36,15 +36,21 @@ class MapDescriptor:
     """
 
     mid: str
+    frame_id: str
+    units: str = "mm"
     name: str = ""
     angle_deg: int = 0
     revision: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.frame_id or self.units != "mm":
+            raise ValueError("maps require an explicit frame and canonical millimetres")
 
 
 class MapProvider(Protocol):
     """Fetch and decode one robot floorplan into the canonical scene shape.
 
-    `load_scene` returns a mapping with at least `units`, `bounds`, `layers` and `rooms`;
+    `load_scene` returns canonical millimetres and explicit `frame_id`, `bounds`, `layers` and `rooms`;
     the exact scene JSON contract is documented in `docs/architecture.md` and pinned by
     `tests/test_map_service.py`. `active_map` returns None when the robot has no floorplan
     yet (not an error) and raises on a real link failure.
@@ -177,10 +183,13 @@ class RobotDriver(Protocol):
         ...
 
     async def stop_motion(self) -> CommandResult:
-        """Stop the current movement immediately. Must be valid even when idle."""
+        """Attempt the declared native motion stop independently of ordinary drive acts.
+
+        Safe to request while idle; acknowledgement does not prove physical stillness.
+        """
         ...
 
-    async def begin_turn(self, direction: str, *, heading: int | None = None) -> CommandResult:
+    async def begin_turn(self, direction: str, *, degrees: float, heading: int | None = None) -> CommandResult:
         """Start a turn; the hub holds it for `capabilities.motion.turn_hold_s` then calls
         `end_turn`. A brand with exact-angle commands sends them here and returns at once."""
         ...
@@ -193,11 +202,15 @@ class RobotDriver(Protocol):
         """Send the robot back to its charging station."""
         ...
 
-    async def go_to_point(self, x: int, y: int) -> CommandResult:
-        """Drive to a map coordinate (millimetres in the map frame)."""
+    async def clean_at_point(self, x: int, y: int) -> CommandResult:
+        """Start point cleaning at a canonical millimetre coordinate."""
         ...
 
-    async def clean_rooms(self, rooms: Sequence[int], count: int = 1) -> CommandResult:
+    async def navigate_to_point(self, x: int, y: int) -> CommandResult:
+        """Navigate without cleaning to a canonical millimetre coordinate."""
+        ...
+
+    async def clean_rooms(self, rooms: Sequence[str], count: int = 1) -> CommandResult:
         """Clean the given room ids, `count` times each."""
         ...
 

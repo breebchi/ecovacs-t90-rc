@@ -241,7 +241,7 @@ class PlanParserTests(unittest.TestCase):
         self.assertEqual(plan.qcid, "9001")
         self.assertEqual(plan.name, "Sim Daily")
         self.assertTrue(plan.from_ai_recommend)
-        self.assertEqual([room.room_id for room in plan.rooms], [5, 7, 11])
+        self.assertEqual([room.room_id for room in plan.rooms], ["5", "7", "11"])
         self.assertEqual([room.count for room in plan.rooms], [1, 2, 1])
         # Raw string fields after the room id are preserved verbatim ("" stays "").
         self.assertEqual(plan.rooms[0].params, ("", "1", "0", "15", "0", "0", "0"))
@@ -255,7 +255,7 @@ class PlanParserTests(unittest.TestCase):
     def test_room_entry_without_a_room_id_is_skipped(self) -> None:
         plan = parse_plan(plan_object(content="junk;;1,5,,1,0,15,0,0,0"))
         assert plan is not None
-        self.assertEqual([room.room_id for room in plan.rooms], [5])
+        self.assertEqual([room.room_id for room in plan.rooms], ["5"])
 
     def test_multiple_map_groups_are_flattened_in_order(self) -> None:
         payload = reply(
@@ -281,7 +281,7 @@ class PlanParserTests(unittest.TestCase):
         )
         plans = parse_plans(payload)
         self.assertEqual([(plan.qcid, plan.mid) for plan in plans], [("9001", MID), ("9002", "other-mid")])
-        self.assertEqual(plans[1].rooms[0].room_id, 3)
+        self.assertEqual(plans[1].rooms[0].room_id, "3")
 
     def test_plan_mid_falls_back_to_the_group_mid(self) -> None:
         payload = reply([{"array": [plan_object(mid=None)], "mid": MID}])

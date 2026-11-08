@@ -27,7 +27,7 @@ from .robot import MapDescriptor, MapProvider
 
 _LOGGER = logging.getLogger("map")
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 class MapServiceError(RuntimeError):
@@ -57,7 +57,7 @@ class MapService:
             revision = dict(descriptor.revision)
 
             if not refresh and self._scene is not None:
-                if self._scene.get("revision") == revision:
+                if self._scene.get("revision") == revision and self._scene.get("frame_id") == descriptor.frame_id:
                     return self._remember(self._scene, descriptor, source="memory")
 
             if not refresh:
@@ -103,14 +103,18 @@ class MapService:
         if not isinstance(scene, Mapping):
             raise MapServiceError("map provider returned no scene")
         missing = [
-            key for key in ("units", "bounds", "layers", "rooms") if key not in scene
+            key for key in ("units", "frame_id", "bounds", "layers", "rooms") if key not in scene
         ]
         if missing:
             raise MapServiceError(f"map scene is missing {', '.join(missing)}")
+        if scene["units"] != "mm" or scene["frame_id"] != descriptor.frame_id:
+            raise MapServiceError("map scene must use the descriptor frame and canonical millimetres")
         if not isinstance(scene["layers"], Mapping):
             raise MapServiceError("map scene layers must be a mapping")
         if not isinstance(scene["rooms"], (list, tuple)):
             raise MapServiceError("map scene rooms must be a list")
+        if any(not isinstance(room, Mapping) or not isinstance(room.get("id"), str) or not room["id"] for room in scene["rooms"]):
+            raise MapServiceError("map room IDs must be non-empty opaque strings")
         return scene
 
     # -- scene -----------------------------------------------------------------------
@@ -128,7 +132,8 @@ class MapService:
             "mid": descriptor.mid,
             "name": descriptor.name,
             "angle_deg": descriptor.angle_deg,
-            "units": payload["units"],
+            "units": "mm",
+            "frame_id": descriptor.frame_id,
             "revision": revision,
             "bounds": payload["bounds"],
             "layers": layers,
@@ -182,7 +187,7 @@ class MapService:
         if payload.get("cache_version") != CACHE_VERSION:
             return None
         scene = payload.get("scene")
-        if not isinstance(scene, dict) or scene.get("revision") != revision:
+        if not isinstance(scene, dict) or scene.get("revision") != revision or scene.get("frame_id") != descriptor.frame_id or scene.get("units") != "mm":
             return None
         if not all(key in scene for key in ("mid", "bounds", "layers", "rooms")):
             _LOGGER.warning("ignoring incomplete map cache %s", path)

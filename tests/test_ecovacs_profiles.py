@@ -91,7 +91,7 @@ class T90ModelTests(unittest.TestCase):
         profile = T90_MODEL.profile
         self.assertEqual(T90_MODEL.id, "t90")
         self.assertEqual(profile.id, "t90")
-        self.assertEqual(profile.label, "Ecovacs T90 (measured)")
+        self.assertEqual(profile.label, "Ecovacs T90 (experimental service)")
         self.assertTrue(profile.verified)
         self.assertEqual(profile.protocol, "ecovacs-ngiot-v2")
         self.assertTrue(profile.note)
@@ -321,7 +321,7 @@ class ResolutionTests(unittest.TestCase):
         )
 
 
-class EcovacsSettingsAliasTests(unittest.TestCase):
+class EcovacsSettingsTests(unittest.TestCase):
     def settings(self, env: dict[str, str] | None = None) -> EcovacsSettings:
         with patch.dict(os.environ, env or {}, clear=True):
             return EcovacsSettings()
@@ -329,11 +329,10 @@ class EcovacsSettingsAliasTests(unittest.TestCase):
     def test_profile_env_names(self) -> None:
         self.assertEqual(self.settings().profile, "")
         self.assertEqual(
-            self.settings({"ECOVACS_PROFILE": "legacy"}).profile, "legacy"
+            self.settings({"ECOVACS_PROFILE": "legacy"}).profile, ""
         )
         self.assertEqual(self.settings({"ROBOT_PROFILE": "t90"}).profile, "t90")
-        # The brand-neutral selector wins when both spellings are set (uniform with
-        # every other ROBOT_* / ECOVACS_* pair).
+        # Removed selectors never affect the application.
         self.assertEqual(
             self.settings(
                 {"ECOVACS_PROFILE": "legacy", "ROBOT_PROFILE": "t90"}
@@ -343,7 +342,7 @@ class EcovacsSettingsAliasTests(unittest.TestCase):
 
     def test_device_env_names(self) -> None:
         self.assertIsNone(self.settings().device)
-        self.assertEqual(self.settings({"ECOVACS_DEVICE": "did-a"}).device, "did-a")
+        self.assertIsNone(self.settings({"ECOVACS_DEVICE": "did-a"}).device)
         self.assertEqual(self.settings({"ROBOT_DEVICE": "did-b"}).device, "did-b")
         self.assertEqual(
             self.settings(
@@ -433,7 +432,7 @@ class BrandPluginTests(unittest.TestCase):
         self.assertTrue(simulated.identity.simulated)
         self.assertEqual(simulated.identity.brand, "ecovacs")
         self.assertEqual(simulated.identity.profile, "t90")
-        self.assertEqual(simulated.identity.profile_label, "Ecovacs T90 (measured)")
+        self.assertEqual(simulated.identity.profile_label, "Ecovacs T90 (experimental service)")
         self.assertEqual(simulated.identity.protocol, "ecovacs-ngiot-v2")
         self.assertIs(simulated.identity.profile_verified, True)
         self.assertTrue(simulated.identity.profile_supported)

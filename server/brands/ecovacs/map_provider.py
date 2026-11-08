@@ -49,6 +49,7 @@ class T90MapProvider:
             return None
         return MapDescriptor(
             mid=mid,
+            frame_id=f"ecovacs:{mid}",
             name=str(entry.get("name", "") or ""),
             angle_deg=_as_int(entry.get("angle")),
             revision=self._revision(entry),
@@ -131,10 +132,7 @@ class T90MapProvider:
             for raw_entry in layer["entries"]:
                 shaped = dict(raw_entry)
                 if key in {"room", "blockline"}:
-                    try:
-                        room_id = int(shaped["id"])
-                    except (KeyError, TypeError, ValueError):
-                        room_id = None
+                    room_id = str(shaped["id"]) if shaped.get("id") is not None else None
                     shaped["room_id"] = room_id
                     if room_id in room_by_id:
                         shaped["name"] = room_by_id[room_id].get("name", "")
@@ -145,7 +143,8 @@ class T90MapProvider:
             "mid": revision["mid"],
             "name": descriptor.name,
             "angle_deg": int(descriptor.angle_deg or 0),
-            "units": "mm",
+            "units": descriptor.units,
+            "frame_id": descriptor.frame_id,
             "revision": revision,
             "bounds": decoded_info["bounds"],
             "layers": layers,

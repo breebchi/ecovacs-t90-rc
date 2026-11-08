@@ -167,9 +167,9 @@ class MapSetTests(unittest.TestCase):
         )
         self.assertEqual(decoded["room_count"], 1)
         room = decoded["rooms"][0]
-        self.assertEqual(room["id"], 2)
+        self.assertEqual(room["id"], "2")
         self.assertEqual(room["name"], "Bathroom")
-        self.assertEqual(room["connected_rooms"], [6])
+        self.assertEqual(room["connected_rooms"], ["6"])
         self.assertEqual(room["clean_order"], 7)
         self.assertEqual((room["center_x_mm"], room["center_y_mm"]), (1825, -1725))
         self.assertEqual(room["clean_config"], "1-0-2")
@@ -181,7 +181,7 @@ class MapSetTests(unittest.TestCase):
         room = mapdata.parse_room_row(
             ["6", "Hall", "0", "2-5-7-8-10", "6", "2625", "275", "1-0-2", " ", "1", "0", "0"]
         )
-        self.assertEqual(room["connected_rooms"], [2, 5, 7, 8, 10])
+        self.assertEqual(room["connected_rooms"], ["2", "5", "7", "8", "10"])
 
 
 class TraceTests(unittest.TestCase):

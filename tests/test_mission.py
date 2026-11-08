@@ -57,9 +57,9 @@ def epoch(*, day: int = 3, hour: int = 13, minute: int = 0, second: int = 0) -> 
 def rooms() -> list[dict]:
     """Three disjoint rooms in the map frame (millimetres)."""
     return [
-        {"id": 1, "name": "Room one", "points": ((0, 0), (1000, 0), (1000, 1000), (0, 1000))},
-        {"id": 2, "name": "Room two", "points": ((2000, 0), (3000, 0), (3000, 1000), (2000, 1000))},
-        {"id": 3, "name": "Room three", "points": ((0, 2000), (1000, 2000), (1000, 3000), (0, 3000))},
+        {"id": "1", "name": "Room one", "points": ((0, 0), (1000, 0), (1000, 1000), (0, 1000))},
+        {"id": "2", "name": "Room two", "points": ((2000, 0), (3000, 0), (3000, 1000), (2000, 1000))},
+        {"id": "3", "name": "Room three", "points": ((0, 2000), (1000, 2000), (1000, 3000), (0, 3000))},
     ]
 
 
@@ -117,10 +117,10 @@ PLAN_DAILY = CleanPlan(
     icon="map-customize-daily",
     from_ai_recommend=True,
     state=0,
-    rooms=tuple(PlanRoom(room_id=room, count=1, params=("", "1", "0", "15", "0", "0", "0")) for room in (1, 2, 3)),
+    rooms=tuple(PlanRoom(room_id=str(room), count=1, params=("", "1", "0", "15", "0", "0", "0")) for room in (1, 2, 3)),
 )
 PLAN_DEEP = CleanPlan(
-    qcid="9002", name="Sim Deep", mid="map-1", rooms=(PlanRoom(room_id=3, count=1),)
+    qcid="9002", name="Sim Deep", mid="map-1", rooms=(PlanRoom(room_id="3", count=1),)
 )
 SCHEDULE_DAILY = Schedule(
     sid="s1",
@@ -190,35 +190,40 @@ class PointInPolygonTests(unittest.TestCase):
         self.assertFalse(point_in_polygon(5, 5, ((0, 0), (1, 1), (2, 2))))
 
     def test_room_at_point_and_degenerate_input(self) -> None:
-        self.assertEqual(room_at_point(rooms(), *ROOM_ONE), 1)
-        self.assertEqual(room_at_point(rooms(), *ROOM_TWO), 2)
+        self.assertEqual(room_at_point(rooms(), *ROOM_ONE), "1")
+        self.assertEqual(room_at_point(rooms(), *ROOM_TWO), "2")
         self.assertIsNone(room_at_point(rooms(), 1500, 500))
         self.assertIsNone(room_at_point(rooms(), None, 500))
         self.assertIsNone(room_at_point(rooms(), "junk", 500))
         self.assertIsNone(room_at_point([{"name": "no id", "points": self.SQUARE}], 5, 5))
 
+    def test_room_ids_are_opaque_and_not_integer_coerced(self) -> None:
+        room = {"id": "kitchen-west", "points": self.SQUARE}
+        self.assertEqual(room_at_point([room], 5, 5), "kitchen-west")
+        self.assertIsNone(room_at_point([{**room, "id": 1}], 5, 5))
+
     def test_room_polygon_accepts_lists_dicts_and_mappings(self) -> None:
         room = {
-            "id": 1,
+            "id": "1",
             "points": [[0, 0], {"x": 10, "y": 0}, (10, 10), (0, 10)],
         }
-        self.assertEqual(room_at_point([room], 5, 5), 1)
+        self.assertEqual(room_at_point([room], 5, 5), "1")
 
     def test_scene_rooms_merges_names_and_polygons(self) -> None:
         scene = {
             "rooms": [
-                {"id": 1, "name": "Room one", "center_x_mm": 500, "center_y_mm": 500},
-                {"id": 2, "name": "Room two"},
+                {"id": "1", "name": "Room one", "center_x_mm": 500, "center_y_mm": 500},
+                {"id": "2", "name": "Room two"},
             ],
             "layers": {
                 "room": [
-                    {"id": "1", "room_id": 1, "points": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}, {"x": 0, "y": 10}]},
+                    {"id": "1", "room_id": "1", "points": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}, {"x": 0, "y": 10}]},
                     "junk",
                 ]
             },
         }
         merged = scene_rooms(scene)
-        self.assertEqual([room["id"] for room in merged], [1, 2])
+        self.assertEqual([room["id"] for room in merged], ["1", "2"])
         self.assertEqual(merged[0]["name"], "Room one")
         self.assertEqual(len(merged[0]["points"]), 4)
         self.assertEqual(merged[1]["points"], ())
@@ -324,6 +329,7 @@ class EmptySnapshotTests(unittest.TestCase):
             self.assertIsNone(snapshot[key], key)
         self.assertEqual(snapshot["executed_rooms"], [])
         self.assertEqual(snapshot["samples"], [])
+        self.assertIsNone(snapshot["progress_provenance"])
         self.assertEqual(
             snapshot["progress"], {"rooms_total": 0, "rooms_done": 0, "fraction": None}
         )
@@ -342,6 +348,7 @@ class EmptySnapshotTests(unittest.TestCase):
                 "executed_rooms",
                 "current_room",
                 "progress",
+                "progress_provenance",
                 "stats",
                 "samples",
                 "trace",
@@ -363,7 +370,8 @@ class EmptySnapshotTests(unittest.TestCase):
         self.assertFalse(snapshot["active"])
         self.assertEqual(snapshot["clean_id"], "c1")
         self.assertEqual(snapshot["started"], 990.0)
-        self.assertEqual(snapshot["executed_rooms"], [1, 2])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2"])
+        self.assertEqual(snapshot["progress_provenance"], "inferred_trace_room_visits")
         self.assertEqual(snapshot["progress"]["rooms_done"], 2)
         self.assertEqual(snapshot["source"], "plan")
 
@@ -429,7 +437,7 @@ class SessionAndSamplesTests(unittest.TestCase):
         snapshot = tracker.snapshot()
         self.assertEqual(snapshot["clean_id"], "clean-2")
         self.assertEqual(snapshot["samples"], [])
-        self.assertEqual(snapshot["executed_rooms"], [2])
+        self.assertEqual(snapshot["executed_rooms"], ["2"])
 
     def test_return_to_station_keeps_the_last_run_summary(self) -> None:
         # Regression: the activity `since` restarts on every state transition and must not
@@ -505,7 +513,7 @@ class LastRunAdoptionTests(unittest.TestCase):
             {"kind": "schedule", "sid": "s1", "confidence": "exact"},
         )
         self.assertEqual(snapshot["plan"]["qcid"], "9001")
-        self.assertEqual(snapshot["executed_rooms"], [1, 2, 3])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2", "3"])
         self.assertEqual(
             snapshot["progress"], {"rooms_total": 3, "rooms_done": 3, "fraction": 1.0}
         )
@@ -523,7 +531,7 @@ class LastRunAdoptionTests(unittest.TestCase):
         self.assertFalse(snapshot["active"])
         self.assertEqual(snapshot["clean_id"], "clean-1")
         self.assertEqual(snapshot["started"], self.RUN_START)
-        self.assertEqual(snapshot["executed_rooms"], [1, 2, 3])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2", "3"])
         self.assertEqual(snapshot["stats"], {"area": 47, "time_s": 4380})
         self.assertEqual(len(snapshot["samples"]), 1)
         self.assertIsNone(snapshot["plan"])
@@ -598,7 +606,7 @@ class LastRunAdoptionTests(unittest.TestCase):
         self.assertTrue(running["active"])
         self.assertEqual(running["clean_id"], "clean-2")
         self.assertEqual(running["started"], new_start)
-        self.assertEqual(running["executed_rooms"], [1])
+        self.assertEqual(running["executed_rooms"], ["1"])
         self.assertLessEqual(len(running["samples"]), 1)  # not the old run's 47 m² curve
         # The robot docks again: the new run's summary is kept.
         tracker.set_now(epoch(day=3, hour=12, minute=5))
@@ -612,7 +620,7 @@ class LastRunAdoptionTests(unittest.TestCase):
         summary = tracker.snapshot()
         self.assertFalse(summary["active"])
         self.assertEqual(summary["clean_id"], "clean-2")
-        self.assertEqual(summary["executed_rooms"], [1])
+        self.assertEqual(summary["executed_rooms"], ["1"])
         self.assertEqual(summary["stats"], {"area": 3, "time_s": 180})
 
 
@@ -640,7 +648,7 @@ class AttributionTests(unittest.TestCase):
         )
         self.assertEqual(snapshot["plan"]["qcid"], "9001")
         self.assertEqual(
-            [room["id"] for room in snapshot["plan"]["rooms"]], [1, 2, 3]
+            [room["id"] for room in snapshot["plan"]["rooms"]], ["1", "2", "3"]
         )
 
     def test_exact_attribution_window_edges(self) -> None:
@@ -675,12 +683,12 @@ class AttributionTests(unittest.TestCase):
             snapshot["attribution"], {"kind": "plan", "qcid": "9001", "confidence": "inferred"}
         )
         self.assertEqual(snapshot["plan"]["name"], "Sim Daily")
-        self.assertEqual(snapshot["executed_rooms"], [1, 2])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2"])
         self.assertEqual(snapshot["progress"]["rooms_total"], 3)
 
     def test_ambiguous_prefix_match_leaves_the_plan_null(self) -> None:
         twin = CleanPlan(qcid="9003", name="Twin", mid="map-1",
-                         rooms=tuple(PlanRoom(room_id=room) for room in (1, 2, 3)))
+                         rooms=tuple(PlanRoom(room_id=str(room)) for room in (1, 2, 3)))
         tracker = make_tracker(plans=(PLAN_DAILY, twin))
         feed(tracker, now=1000.0, state="cleaning", since=995.0)
         tracker.set_mission_readout(MissionReadout(trigger="app", trace=trace([1, 2])))
@@ -688,7 +696,7 @@ class AttributionTests(unittest.TestCase):
         self.assertIsNone(snapshot["attribution"])
         self.assertIsNone(snapshot["plan"])
         self.assertEqual(snapshot["source"], "app")
-        self.assertEqual(snapshot["executed_rooms"], [1, 2])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2"])
 
     def test_no_matching_plan_shows_the_executed_order_only(self) -> None:
         tracker = make_tracker()
@@ -697,13 +705,13 @@ class AttributionTests(unittest.TestCase):
         snapshot = tracker.snapshot()
         self.assertIsNone(snapshot["attribution"])
         self.assertIsNone(snapshot["plan"])
-        self.assertEqual(snapshot["executed_rooms"], [2])
+        self.assertEqual(snapshot["executed_rooms"], ["2"])
         self.assertEqual(snapshot["source"], "app")
         self.assertEqual(snapshot["progress"], {"rooms_total": 0, "rooms_done": 0, "fraction": None})
 
     def test_other_map_plans_are_not_used_for_inference(self) -> None:
         other = CleanPlan(qcid="9009", name="Other map", mid="other-map",
-                          rooms=tuple(PlanRoom(room_id=room) for room in (1, 2)))
+                          rooms=tuple(PlanRoom(room_id=str(room)) for room in (1, 2)))
         tracker = make_tracker(plans=(other,))
         feed(tracker, now=1000.0, state="cleaning", since=995.0)
         tracker.set_mission_readout(MissionReadout(trigger="app", trace=trace([1])))
@@ -727,7 +735,7 @@ class DwellAndChipsTests(unittest.TestCase):
             MissionReadout(trigger="app", trace=CleanTrace(clean_id="c1", total_count=len(points), points=points))
         )
         snapshot = tracker.snapshot()
-        self.assertEqual(snapshot["executed_rooms"], [1])
+        self.assertEqual(snapshot["executed_rooms"], ["1"])
         self.assertEqual(MIN_DWELL_GAP_POINTS, 60)
 
     def test_dwell_threshold_is_inclusive(self) -> None:
@@ -737,7 +745,7 @@ class DwellAndChipsTests(unittest.TestCase):
         tracker.set_mission_readout(
             MissionReadout(trigger="app", trace=CleanTrace(clean_id="c1", total_count=len(points), points=points))
         )
-        self.assertEqual(tracker.snapshot()["executed_rooms"], [1, 2])
+        self.assertEqual(tracker.snapshot()["executed_rooms"], ["1", "2"])
 
     def test_chips_are_current_while_cleaning_and_done_after(self) -> None:
         tracker = make_tracker()
@@ -745,12 +753,12 @@ class DwellAndChipsTests(unittest.TestCase):
         tracker.set_pose(*ROOM_TWO)
         tracker.set_mission_readout(MissionReadout(trigger="app", trace=trace([1, 2])))
         snapshot = tracker.snapshot()
-        self.assertEqual(snapshot["executed_rooms"], [1, 2])
+        self.assertEqual(snapshot["executed_rooms"], ["1", "2"])
         self.assertEqual(
             [room["state"] for room in snapshot["plan"]["rooms"]],
             ["done", "current", "pending"],
         )
-        self.assertEqual(snapshot["current_room"], {"id": 2, "name": "Room two"})
+        self.assertEqual(snapshot["current_room"], {"id": "2", "name": "Room two"})
         self.assertEqual(snapshot["progress"], {"rooms_total": 3, "rooms_done": 1, "fraction": 0.3333})
         # Once the robot has left room 2 (or the run ended) the visited rooms are done.
         feed(tracker, now=1100.0, state="idle", since=1095.0)
@@ -768,7 +776,7 @@ class DwellAndChipsTests(unittest.TestCase):
         feed(tracker, now=1000.0, state="cleaning", since=995.0)
         tracker.set_pose(None, None)
         tracker.set_mission_readout(MissionReadout(trigger="app", trace=trace([1])))
-        self.assertEqual(tracker.snapshot()["current_room"], {"id": 1, "name": "Room one"})
+        self.assertEqual(tracker.snapshot()["current_room"], {"id": "1", "name": "Room one"})
 
     def test_trace_summary_and_error_are_exposed(self) -> None:
         tracker = make_tracker()
@@ -813,7 +821,7 @@ class DwellAndChipsTests(unittest.TestCase):
 class AutomationPayloadTests(unittest.TestCase):
     def test_plans_schedules_and_room_names(self) -> None:
         other_plan = CleanPlan(qcid="9009", name="Other", mid="other-map",
-                               rooms=(PlanRoom(room_id=1),))
+                               rooms=(PlanRoom(room_id="1"),))
         snapshot = AutomationSnapshot(
             plans=(PLAN_DAILY, other_plan),
             schedules=(SCHEDULE_DAILY,),
@@ -832,7 +840,7 @@ class AutomationPayloadTests(unittest.TestCase):
         self.assertIsNone(payload["error"])
         daily = payload["plans"][0]
         self.assertEqual(daily["qcid"], "9001")
-        self.assertEqual([room["id"] for room in daily["rooms"]], [1, 2, 3])
+        self.assertEqual([room["id"] for room in daily["rooms"]], ["1", "2", "3"])
         self.assertEqual([room["name"] for room in daily["rooms"]],
                          ["Room one", "Room two", "Room three"])
         self.assertEqual(daily["rooms"][0]["count"], 1)

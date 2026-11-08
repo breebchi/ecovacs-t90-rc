@@ -322,15 +322,12 @@ def decode_map_info(value: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # getMapSet_V2
 # --------------------------------------------------------------------------------------
-def _split_ids(text: str) -> list[int]:
-    ids: list[int] = []
+def _split_ids(text: str) -> list[str]:
+    ids: list[str] = []
     for chunk in text.replace(",", "-").split("-"):
         chunk = chunk.strip()
         if chunk:
-            try:
-                ids.append(int(float(chunk)))
-            except ValueError:
-                continue
+            ids.append(chunk)
     return ids
 
 
@@ -353,7 +350,7 @@ def parse_room_row(row: list[Any]) -> dict[str, Any]:
             clean_parts = None
 
     return {
-        "id": _as_int(field(0)),
+        "id": field(0),
         "name": field(1),
         "icon": field(2),
         # Hypothesis: ids of rooms sharing a boundary. Hall lists Bathroom 2, Rita 5,

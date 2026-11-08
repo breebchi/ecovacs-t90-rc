@@ -284,8 +284,8 @@ def parse_plan_room(entry: Any) -> PlanRoom | None:
     fields = text.split(",")
     if len(fields) < 2:
         return None
-    room_id = _as_int(fields[1])
-    if room_id is None:
+    room_id = fields[1].strip()
+    if not room_id:
         return None
     count = _as_int(fields[3]) if len(fields) > 3 else None
     return PlanRoom(

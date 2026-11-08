@@ -18,10 +18,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from pydantic import TypeAdapter
+from server.contracts import ActionRequest, Caller, ServiceError
 from server.config import Settings  # noqa: E402
 from server.hub import RobotHub  # noqa: E402
 from server.robot import (  # noqa: E402
     CleaningCapabilities,
+    CANONICAL_DRIVE_ACTS, CANONICAL_WORK_MODES, CANONICAL_CLEAN_TYPES,
     DeviceMatch,
     MapCapabilities,
     ModelCatalog,
@@ -39,10 +42,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: Generation A: full drive vocabulary, maps/rooms/station, its own protocol.
 GEN_A_CAPS = RobotCapabilities(
-    motion=MotionCapabilities(pulse_gap_s=0.05),
-    cleaning=CleaningCapabilities(),
+    motion=MotionCapabilities(acts=frozenset(CANONICAL_DRIVE_ACTS), pulse_gap_s=0.05,
+                              turn_style="hold", turn_rate_deg_s=50),
+    cleaning=CleaningCapabilities(work_modes=frozenset(CANONICAL_WORK_MODES),
+                                  clean_types=frozenset(CANONICAL_CLEAN_TYPES), room_count_max=5),
     station=StationCapabilities(available=True),
     map=MapCapabilities(available=True),
+    pose=True, point_cleaning=True, stop_motion=True, stop_cleaning_effect="return",
     raw_commands=True,
 )
 
@@ -60,6 +66,7 @@ GEN_B_CAPS = RobotCapabilities(
     ),
     station=StationCapabilities(available=False),
     map=MapCapabilities(available=False, rooms=False),
+    stop_motion=True,
     raw_commands=False,
 )
 
@@ -209,15 +216,22 @@ class HubOverEitherGenerationTests(unittest.TestCase):
 
         async def scenario() -> None:
             try:
-                await hub_a.drive("backward", 1)
-                await hub_a.return_to_station()
-                self.assertIn("go_home", driver_a.method_names())
-                with self.assertRaises(ValueError):
-                    await hub_b.drive("backward", 1)
-                with self.assertRaises(UnsupportedCommand):
-                    await hub_b.return_to_station()
-                with self.assertRaises(ValueError):
-                    await hub_b.send("getPos")
+                adapter = TypeAdapter(ActionRequest)
+                for hub in (hub_a, hub_b):
+                    observation = await hub.observe()
+                    for operation, arguments in (("work_mode", {"mode": "mop"}),
+                                                  ("return_to_station", {})):
+                        request = adapter.validate_python(dict(request_id=operation,
+                            expected_instance_id=observation.instance_id,
+                            expected_connection_generation=observation.connection_generation,
+                            operation=operation, arguments=arguments))
+                        if hub is hub_a:
+                            self.assertFalse((await hub.preview(Caller(id="conformance"), request)).dispatches)
+                        else:
+                            with self.assertRaises(ServiceError) as error:
+                                await hub.preview(Caller(id="conformance"), request)
+                            self.assertEqual(error.exception.code, "unsupported")
+                self.assertEqual(driver_a.commands, [])
                 self.assertEqual(driver_b.commands, [])
             finally:
                 await hub_a.close()

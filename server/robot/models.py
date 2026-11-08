@@ -103,7 +103,7 @@ class ModelProfile:
     match: DeviceMatch = field(default_factory=DeviceMatch)
     capabilities: RobotCapabilities | None = None
     protocol: str = ""
-    verified: bool = True
+    verified: bool = False
     note: str = ""
 
     def __post_init__(self) -> None:
